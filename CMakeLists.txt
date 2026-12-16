@@ -44,6 +44,7 @@ add_library(vulcan_core STATIC
     src/file_io.cpp
     src/batch_scan.cpp
     src/batch_runner.cpp
+    src/report_writer.cpp
 )
 target_include_directories(vulcan_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(vulcan_core PUBLIC cxx_std_20)
