@@ -34,6 +34,7 @@ struct CliOptions {
     std::filesystem::path input;
     std::optional<std::filesystem::path> output;
     vulcan::SourceLanguage language = vulcan::SourceLanguage::Auto;
+    vulcan::AsmArchitecture arch = vulcan::AsmArchitecture::Unknown;  ///< Unknown = auto-detect
     int max_retries = 3;
     bool verbose = false;
     bool show_help = false;
@@ -41,13 +42,16 @@ struct CliOptions {
 };
 
 void print_help(std::ostream& out) {
-    out << "VULCAN " << kVersion << " - transpile Python, Ruby and x86-64 Assembly to C++20\n\n"
+    out << "VULCAN " << kVersion << " - transpile Python, Ruby and x86-64 / ARM Assembly to C++20\n\n"
         << "Usage:\n"
-        << "  vulcan --input <path> [--output <path>] [--lang auto|python|ruby|asm] [--max-retries <n>]\n\n"
+        << "  vulcan --input <path> [--output <path>] [--lang auto|python|ruby|asm] [--arch auto|x86-64|arm64|arm32]\n"
+        << "         [--max-retries <n>]\n\n"
         << "Options:\n"
         << "  -i, --input <path>       Source file to translate (required)\n"
         << "  -o, --output <path>      Write verified C++20 here (default: stdout)\n"
-        << "  -l, --lang <lang>        auto (default), python, ruby, asm\n"
+        << "  -l, --lang <lang>        auto (default), python, ruby, asm, or an architecture name\n"
+        << "                           (x86-64, arm64, arm32), which implies asm\n"
+        << "  -a, --arch <arch>        Assembly architecture: auto (default, detected), x86-64, arm64, arm32\n"
         << "  -r, --max-retries <n>    Compiler-feedback repair rounds, 0-" << kMaxRetriesLimit << " (default 3)\n"
         << "  -v, --verbose            Print progress to stderr\n"
         << "  -h, --help               Show this help\n"
@@ -94,8 +98,19 @@ std::string parse_arguments(const std::vector<std::string_view>& args, CliOption
         } else if (arg == "-l" || arg == "--lang") {
             if (!next_value(value)) return "--lang requires a value";
             const auto language = vulcan::parse_language(value);
-            if (!language) return "unknown language '" + std::string(value) + "' (use auto, python, ruby or asm)";
+            if (!language) {
+                return "unknown language '" + std::string(value) + "' (use auto, python, ruby, asm, x86-64, arm64 or arm32)";
+            }
             options.language = *language;
+            // `--lang arm64` both selects Assembly and pins the architecture.
+            if (const auto arch = vulcan::parse_asm_architecture(value); arch && *arch != vulcan::AsmArchitecture::Unknown) {
+                options.arch = *arch;
+            }
+        } else if (arg == "-a" || arg == "--arch") {
+            if (!next_value(value)) return "--arch requires a value";
+            const auto arch = vulcan::parse_asm_architecture(value);
+            if (!arch) return "unknown architecture '" + std::string(value) + "' (use auto, x86-64, arm64 or arm32)";
+            options.arch = *arch;
         } else if (arg == "-r" || arg == "--max-retries") {
             if (!next_value(value)) return "--max-retries requires a number";
             const auto n = parse_int(value);
@@ -106,6 +121,10 @@ std::string parse_arguments(const std::vector<std::string_view>& args, CliOption
         } else {
             return "unknown argument '" + std::string(arg) + "'";
         }
+    }
+    if (options.arch != vulcan::AsmArchitecture::Unknown && options.language != vulcan::SourceLanguage::Auto &&
+        options.language != vulcan::SourceLanguage::Assembly) {
+        return "--arch only applies to assembly input";
     }
     if (!options.show_help && !options.show_version && options.input.empty()) return "--input is required";
     return {};
@@ -171,6 +190,7 @@ int main(int argc, char** argv) {
     request.input_path = options.input;
     request.language = options.language;
     request.max_retries = options.max_retries;
+    request.metadata.assembly.architecture = options.arch;
     if (const std::string error = read_input(options.input, request.source); !error.empty()) {
         std::cerr << "vulcan: " << error << '\n';
         return kExitInput;
@@ -218,7 +238,12 @@ int main(int argc, char** argv) {
             std::cerr << "vulcan: " << error << '\n';
             return kExitIo;
         }
-        std::cerr << "vulcan: wrote " << options.output->string() << " (" << to_display_name(result.language)
+        std::string source_kind(to_display_name(result.language));
+        if (result.language == vulcan::SourceLanguage::Assembly &&
+            result.metadata.assembly.architecture != vulcan::AsmArchitecture::Unknown) {
+            source_kind = std::string(to_display_name(result.metadata.assembly.architecture)) + " " + source_kind;
+        }
+        std::cerr << "vulcan: wrote " << options.output->string() << " (" << source_kind
                   << ", verified in " << result.attempts << " attempt(s))\n";
     } else {
         std::cout << result.cpp_code;
