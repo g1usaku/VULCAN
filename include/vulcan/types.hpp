@@ -28,6 +28,25 @@ enum class SourceLanguage {
 /// name accepted by parse_asm_architecture (x86-64, arm64, arm32, ...).
 [[nodiscard]] std::optional<SourceLanguage> parse_language(std::string_view text);
 
+/// LLM backend family. `Auto` infers it from VULCAN_API_URL (a loopback URL
+/// selects Local); the others pin the wire format and default endpoint.
+enum class LlmProvider {
+    Auto,
+    Anthropic,  ///< Anthropic Messages API
+    OpenAI,     ///< OpenAI Chat Completions (or any hosted OpenAI-compatible API)
+    Local,      ///< Local OpenAI-compatible server: llama.cpp, Ollama, LM Studio
+};
+
+/// "auto", "anthropic", "openai", "local".
+[[nodiscard]] std::string_view to_cli_name(LlmProvider provider) noexcept;
+
+/// "Anthropic", "OpenAI", "Local server", "Auto".
+[[nodiscard]] std::string_view to_display_name(LlmProvider provider) noexcept;
+
+/// Parses a provider name (case-insensitive): auto | anthropic | claude |
+/// openai | local | ollama | llama.cpp | llamacpp | lmstudio | lm-studio.
+[[nodiscard]] std::optional<LlmProvider> parse_llm_provider(std::string_view text);
+
 /// Instruction-set architecture of an assembly input.
 enum class AsmArchitecture {
     Unknown,  ///< Not detected / not assembly

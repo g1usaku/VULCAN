@@ -47,6 +47,38 @@ std::string_view to_cli_name(SourceLanguage language) noexcept {
     return "unknown";
 }
 
+std::string_view to_cli_name(LlmProvider provider) noexcept {
+    switch (provider) {
+        case LlmProvider::Auto: return "auto";
+        case LlmProvider::Anthropic: return "anthropic";
+        case LlmProvider::OpenAI: return "openai";
+        case LlmProvider::Local: return "local";
+    }
+    return "unknown";
+}
+
+std::string_view to_display_name(LlmProvider provider) noexcept {
+    switch (provider) {
+        case LlmProvider::Auto: return "Auto";
+        case LlmProvider::Anthropic: return "Anthropic";
+        case LlmProvider::OpenAI: return "OpenAI";
+        case LlmProvider::Local: return "Local server";
+    }
+    return "Unknown";
+}
+
+std::optional<LlmProvider> parse_llm_provider(std::string_view text) {
+    const std::string lowered = to_lower(text);
+    if (lowered == "auto") return LlmProvider::Auto;
+    if (lowered == "anthropic" || lowered == "claude") return LlmProvider::Anthropic;
+    if (lowered == "openai") return LlmProvider::OpenAI;
+    if (lowered == "local" || lowered == "ollama" || lowered == "llama.cpp" || lowered == "llamacpp" ||
+        lowered == "lmstudio" || lowered == "lm-studio") {
+        return LlmProvider::Local;
+    }
+    return std::nullopt;
+}
+
 std::optional<SourceLanguage> parse_language(std::string_view text) {
     const std::string lowered = to_lower(text);
     if (lowered == "auto") return SourceLanguage::Auto;

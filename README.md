@@ -15,6 +15,10 @@ clean, idiomatic, compilable **C++20**, and proves the output compiles:
 
 Only code that compiles (and, with `--verify-behavior`, behaves like the original) is written to `--output`.
 
+Stage 4 adds **local inference** (llama.cpp, Ollama, LM Studio, no API key
+needed on `localhost`) and a **batch mode** that migrates a whole directory
+tree in parallel and writes a JSON or Markdown report.
+
 ```
 source.py ──► detector ──► analyzer ──► profile prompt ──► LLM ──► compiler ──► diff tests ──► out.cpp
                                                              ▲          │ errors      │ mismatches
@@ -90,9 +94,9 @@ the API key is never logged.
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `VULCAN_API_KEY` | yes | API key for the endpoint |
-| `VULCAN_API_URL` | no | Defaults to `https://api.anthropic.com/v1/messages`. Any OpenAI-compatible `.../v1/chat/completions` URL works too. Must be `https://` (plain `http://` only for `localhost`) |
-| `VULCAN_MODEL` | Anthropic: no, OpenAI: yes | Model name. Defaults to `claude-sonnet-5-5` for Anthropic |
+| `VULCAN_API_KEY` | cloud: yes, local: no | API key for the endpoint. Optional for local servers (`--provider local`, or a `localhost` / `127.0.0.1` / `[::1]` URL); when unset no auth header is sent |
+| `VULCAN_API_URL` | no | Defaults to `https://api.anthropic.com/v1/messages` (or, with `--provider openai`, `https://api.openai.com/v1/chat/completions`; with `--provider local`, Ollama's `http://localhost:11434/v1/chat/completions`). Any OpenAI-compatible `.../v1/chat/completions` URL works too. Must be `https://` (plain `http://` only for `localhost`) |
+| `VULCAN_MODEL` | Anthropic: no, OpenAI / local: yes | Model name. Defaults to `claude-sonnet-5-5` for Anthropic |
 | `VULCAN_API_FORMAT` | no | `anthropic` or `openai`; overrides the format inferred from the URL (useful behind gateways) |
 | `VULCAN_CXX` | no | Compiler used for verification (`cl`, `g++`, `clang++` or a path to one). Default: first of `cl`, `clang++`, `g++` on Windows; `g++`, `clang++` elsewhere |
 | `VULCAN_PYTHON` | no | Reference Python for `--verify-behavior` (name or path). Default: `python`, then `python3` on Windows; `python3`, then `python` elsewhere |
@@ -113,13 +117,52 @@ $env:VULCAN_API_URL = "https://api.openai.com/v1/chat/completions"
 $env:VULCAN_MODEL   = "<model name>"
 ```
 
-Local OpenAI-compatible server (for example Ollama or llama.cpp):
+### Providers and local inference servers (Stage 4)
+
+`--provider` picks the backend; `auto` (the default) infers it from
+`VULCAN_API_URL`, and any loopback URL counts as a local server.
+
+| `--provider` | Default URL | Wire format | API key |
+|--------------|-------------|-------------|---------|
+| `auto` | `https://api.anthropic.com/v1/messages` | inferred from the URL | required unless the URL is `localhost` / `127.0.0.1` / `[::1]` |
+| `anthropic` | `https://api.anthropic.com/v1/messages` | Anthropic Messages | required |
+| `openai` | `https://api.openai.com/v1/chat/completions` | OpenAI Chat Completions | required |
+| `local` (aliases `ollama`, `llama.cpp`, `lmstudio`) | `http://localhost:11434/v1/chat/completions` | OpenAI-compatible (Anthropic if the URL ends in `/v1/messages`) | optional |
+
+Usual local endpoints: Ollama `http://localhost:11434/v1/chat/completions`,
+llama.cpp `llama-server` `http://localhost:8080/v1/chat/completions`,
+LM Studio `http://localhost:1234/v1/chat/completions`.
+
+`--timeout <seconds>` (1 to 3600, default 120) bounds each LLM request; large
+local models on a CPU may need several minutes. If nothing listens on a local
+URL, VULCAN stops immediately with a hint instead of retrying, and a local
+request that times out is not retried either (cloud endpoints keep the usual
+backoff on network errors).
+
+Ollama (PowerShell):
 
 ```powershell
-$env:VULCAN_API_URL = "http://localhost:11434/v1/chat/completions"
-$env:VULCAN_MODEL   = "<local model>"
-$env:VULCAN_API_KEY = "local"
+ollama pull qwen2.5-coder:7b
+ollama serve                                   # in another window, if the Ollama app is not running
+
+Remove-Item Env:VULCAN_API_KEY -ErrorAction SilentlyContinue   # not needed locally
+$env:VULCAN_MODEL = "qwen2.5-coder:7b"
+.\build\Release\vulcan.exe --provider local --timeout 600 --input examples\sample.py --output sample_py.cpp
 ```
+
+llama.cpp (PowerShell):
+
+```powershell
+.\llama-server.exe -m .\models\qwen2.5-coder-7b-instruct-q4_k_m.gguf --port 8080 -c 16384   # another window
+
+$env:VULCAN_API_URL = "http://127.0.0.1:8080/v1/chat/completions"
+$env:VULCAN_MODEL   = "qwen2.5-coder"          # llama-server accepts any name
+.\build\Release\vulcan.exe --input examples\stats.py --output stats.cpp --auto-tests --timeout 900
+```
+
+LM Studio: start the local server in the app, then set
+`$env:VULCAN_API_URL = "http://localhost:1234/v1/chat/completions"` and
+`$env:VULCAN_MODEL` to the identifier of the loaded model.
 
 ## Usage
 
@@ -127,6 +170,8 @@ $env:VULCAN_API_KEY = "local"
 vulcan --input <path> [--output <path>] [--lang auto|python|ruby|asm] [--arch auto|x86-64|arm64|arm32]
        [--max-retries <n>] [--verify-behavior] [--test-inputs <json_or_dir>] [--auto-tests]
        [--behavior-retries <n>] [--test-timeout <s>] [--verbose]
+vulcan --input-dir <dir> --output-dir <dir> [--exclude <glob_or_dir>]... [--jobs <n>] [...same options]
+both:  [--provider auto|anthropic|openai|local] [--timeout <s>] [--report <path.json|path.md>]
 ```
 
 | Option | Description |
@@ -142,6 +187,14 @@ vulcan --input <path> [--output <path>] [--lang auto|python|ruby|asm] [--arch au
 | `--auto-tests` | Ask the LLM for 3 to 5 deterministic test cases (normal, empty, boundary and negative inputs) |
 | `--behavior-retries <n>` | Behavioural repair rounds, 0 to 10 (default 2) |
 | `--test-timeout <s>` | Per-run timeout for the original program and the C++ binary, 1 to 300 seconds (default 10) |
+| `-I, --input-dir <dir>` | Batch mode: translate every supported source below `<dir>` (see [Batch directory migration](#batch-directory-migration-stage-4)) |
+| `-O, --output-dir <dir>` | Batch mode: mirror the folder structure here (created if missing) |
+| `-x, --exclude <pattern>` | Batch mode: skip a directory/file name or glob; repeatable |
+| `--no-default-excludes` | Batch mode: also scan `.git`, `venv`, `__pycache__`, ... |
+| `-j, --jobs <n>` | Batch mode: files translated in parallel, 1 to 64 (default 1) |
+| `--report <path>` | Write a `.json` or `.md` report (single file or batch) |
+| `-p, --provider <name>` | `auto` (default), `anthropic`, `openai`, `local` |
+| `--timeout <s>` | Per-request LLM timeout, 1 to 3600 seconds (default 120) |
 | `-v, --verbose` | Progress on stderr |
 | `-h, --help` / `--version` | Help / version |
 
@@ -198,7 +251,91 @@ Exit codes: `0` success, `2` translation still failed after all repairs (the
 last diagnostics are printed), `3` the C++ compiles but still behaves
 differently from the original after all behavioural repairs, `64` bad
 arguments, `66` bad input file or test inputs, `74` output error, `78` missing
-configuration or compiler.
+configuration or compiler. In batch mode `2` means at least one file failed,
+and `3` that every failure was a behavioural mismatch.
+
+## Batch directory migration (Stage 4)
+
+`--input-dir` walks a directory tree, picks up `.py`/`.pyw`, `.rb`,
+`.asm`/`.nasm` and `.s`/`.S` files, and writes one verified `.cpp` per source
+under `--output-dir`, mirroring the folder structure
+(`legacy/pkg/stats.py` -> `cpp/pkg/stats.cpp`). Every file goes through the
+full pipeline: compiler verification and repair, plus behavioural testing with
+`--verify-behavior` / `--auto-tests`.
+
+- **Excludes.** `.git`, `.hg`, `.svn`, `__pycache__`, `node_modules`, `.venv`,
+  `venv`, `.tox`, `.mypy_cache` and `.pytest_cache` are always skipped (unless
+  `--no-default-excludes`). `--exclude` adds more: a pattern without `/`
+  matches any directory or file name (`build`, `venv*`, `*_test.py`), a pattern
+  with `/` matches the path relative to the input directory (`vendor/**`,
+  `src/gen/*.py`). `*` and `?` stay inside one name, `**` crosses directories.
+- **Safety.** Symbolic links are never followed, an output directory inside the
+  input directory is skipped, files over 1 MiB are reported as input errors,
+  and nothing is written for a file that fails. When two sources would map to
+  the same name (`algo.py` and `algo.rb`), both keep their extension
+  (`algo.py.cpp`, `algo.rb.cpp`).
+- **Parallelism.** `--jobs <n>` runs up to `n` files at once. Each worker has
+  its own LLM connection and its own temp directories, and console output is
+  serialised, so lines never interleave. Keep `--jobs` low for a single local
+  GPU or a rate-limited API key.
+- **Reports.** The terminal shows one line per finished file and a final table
+  (source, language, output, attempts, compile, behaviour, time, status) with
+  the diagnostics of failed files. `--report report.json` or `--report
+  report.md` writes the same data to a file; it also works with `--input`.
+
+PowerShell:
+
+```powershell
+# Migrate a whole project with a local Ollama model, 2 files at a time
+$env:VULCAN_MODEL = "qwen2.5-coder:7b"
+.\build\Release\vulcan.exe --provider local --timeout 600 `
+    --input-dir C:\src\legacy-tools --output-dir C:\src\legacy-tools-cpp `
+    --exclude build --exclude "tests/**" --exclude "*_test.py" `
+    --jobs 2 --report C:\src\legacy-tools-cpp\report.md
+
+# Same with Claude, behavioural tests for every file and a JSON report for CI
+$env:VULCAN_API_KEY = "<your key>"
+Remove-Item Env:VULCAN_API_URL, Env:VULCAN_MODEL -ErrorAction SilentlyContinue
+.\build\Release\vulcan.exe --input-dir .\examples --output-dir .\out --exclude tests `
+    --auto-tests --jobs 4 --report .\out\report.json
+if ($LASTEXITCODE -ne 0) {
+    (Get-Content .\out\report.json | ConvertFrom-Json).files |
+        Where-Object status -ne "translated" | Select-Object source, status, error
+}
+```
+
+Linux / macOS:
+
+```bash
+VULCAN_API_URL=http://localhost:8080/v1/chat/completions VULCAN_MODEL=qwen2.5-coder \
+  ./build/vulcan -I legacy -O cpp -x build -x 'venv*' -j 2 --report cpp/report.json
+```
+
+JSON report schema (`--report *.json`):
+
+```json
+{
+  "tool": "vulcan",
+  "input_dir": "legacy", "output_dir": "cpp",
+  "backend": "Local server (OpenAI-compatible) at http://localhost:11434/v1/chat/completions, model qwen2.5-coder:7b, timeout 600s, no API key",
+  "jobs": 2, "elapsed_seconds": 63.4,
+  "totals": {"files": 3, "translated": 2, "failed": 1, "behavior_mismatch": 0},
+  "files": [
+    {"source": "pkg/stats.py", "output": "cpp/pkg/stats.cpp", "language": "python", "architecture": null,
+     "status": "translated", "attempts": 2, "compile_status": "passed",
+     "behavior_status": "passed", "tests_run": 4, "tests_passed": 4,
+     "elapsed_seconds": 4.1, "error": null, "diagnostics": null}
+  ],
+  "skipped": []
+}
+```
+
+`status` is one of `translated`, `translate_failed`, `behavior_mismatch`,
+`input_error`, `output_error`, `internal_error`; `compile_status` is `passed`,
+`failed` or `not_run`; `behavior_status` is `passed`, `mismatch`, `not_run`,
+`skipped_runtime_missing`, `build_failed` or `error`. `output` is `null`
+unless the file was translated; `diagnostics` holds the last compiler output
+or the behavioural mismatch details (truncated to 4000 characters).
 
 ## Behavioural verification (Stage 3)
 
@@ -294,13 +431,17 @@ include/vulcan/        public headers, one per module
   prompt_builder.hpp     system/user/repair prompts, code extraction
   json.hpp               minimal JSON escaping and parsing
   http_transport.hpp     IHttpTransport (WinHTTP / libcurl)
-  llm_client.hpp         Anthropic + OpenAI-compatible client with retries
+  llm_client.hpp         Anthropic / OpenAI / local-server client with retries, --provider, --timeout
   process.hpp            shell-free process execution (stdin payload files, separate stderr, timeouts)
   compiler_verifier.hpp  temp-dir compile verification, executable builds
   diff_verifier.hpp      Stage 3 differential testing against python/ruby
   test_cases.hpp         --test-inputs loading and LLM test-case parsing
   summary.hpp            CLI summary tables
   pipeline.hpp           detection -> LLM -> compile -> repair -> diff test -> semantic repair
+  file_io.hpp            validated source reading (1 MiB limit) and output writing
+  batch_runner.hpp       Stage 4 directory scan, excludes, path mirroring, --jobs worker pool
+  report_writer.hpp      Stage 4 batch table, JSON and Markdown reports
+  cli_options.hpp        CLI parsing, validation and --help
 src/                   implementations (+ platform files *_winhttp, *_curl, *_win32, *_posix;
                        profile_python/ruby/assembly.cpp hold the profile texts)
 src/main.cpp           CLI
@@ -313,7 +454,8 @@ examples/              sample inputs
 - Compilers are started with an argument vector (`fork`/`execv` or `CreateProcessW`); no shell is ever involved, so file names and code cannot inject commands.
 - Generated code is written to a freshly created, randomly named directory under the system temp dir and deleted afterwards. Without `--verify-behavior` it is only compiled (`-c` / `/c`), never executed.
 - `--verify-behavior` **executes** both your original program and the LLM-generated binary on your machine, with your user's permissions (each run in its own working directory inside the temp dir, killed after `--test-timeout`). Only use it on code you trust, ideally inside a container or VM.
-- Only HTTPS endpoints are accepted (HTTP only for `localhost`), redirects are not followed, and header values containing CR/LF are rejected.
+- Only HTTPS endpoints are accepted (HTTP only for `localhost`), redirects are not followed, and header values containing CR/LF are rejected. The API key may be omitted only for loopback (local) servers.
+- Batch mode never follows symbolic links, so a link inside the input tree cannot pull in (or overwrite) files elsewhere.
 - The API key is read from the environment only and never printed.
 
 ## License

@@ -44,47 +44,99 @@ ApiFormat infer_api_format(std::string_view url) {
     return ApiFormat::OpenAI;
 }
 
-LlmConfigResult load_llm_config(const EnvLookup& lookup) {
+LlmConfigResult load_llm_config(const EnvLookup& lookup, const LlmOverrides& overrides) {
     LlmConfigResult result;
     LlmConfig config;
+    const LlmProvider requested = overrides.provider;
 
-    const auto key = lookup("VULCAN_API_KEY");
-    if (!key || key->empty()) {
-        result.error = "VULCAN_API_KEY is not set";
-        return result;
+    if (overrides.timeout) {
+        if (overrides.timeout->count() < 1 || *overrides.timeout > kMaxRequestTimeout) {
+            result.error = "request timeout must be between 1 and " + std::to_string(kMaxRequestTimeout.count()) +
+                           " seconds";
+            return result;
+        }
+        config.request_timeout = *overrides.timeout;
     }
-    if (!is_safe_header_value(*key)) {
-        result.error = "VULCAN_API_KEY contains invalid characters";
-        return result;
-    }
-    config.api_key = *key;
 
     const auto url = lookup("VULCAN_API_URL");
-    config.api_url = (url && !url->empty()) ? *url : std::string(kDefaultAnthropicUrl);
+    if (url && !url->empty()) {
+        config.api_url = *url;
+    } else {
+        switch (requested) {
+            case LlmProvider::OpenAI: config.api_url = std::string(kDefaultOpenAiUrl); break;
+            case LlmProvider::Local: config.api_url = std::string(kDefaultLocalUrl); break;
+            case LlmProvider::Auto:
+            case LlmProvider::Anthropic: config.api_url = std::string(kDefaultAnthropicUrl); break;
+        }
+    }
     if (!is_allowed_url(config.api_url)) {
         result.error = "VULCAN_API_URL must be an https:// URL (http:// is allowed only for localhost)";
         return result;
     }
+    config.local_endpoint = is_loopback_url(config.api_url);
 
+    std::optional<ApiFormat> env_format;
     if (const auto format = lookup("VULCAN_API_FORMAT"); format && !format->empty()) {
         const std::string f = to_lower(*format);
         if (f == "anthropic") {
-            config.format = ApiFormat::Anthropic;
+            env_format = ApiFormat::Anthropic;
         } else if (f == "openai") {
-            config.format = ApiFormat::OpenAI;
+            env_format = ApiFormat::OpenAI;
         } else {
             result.error = "VULCAN_API_FORMAT must be 'anthropic' or 'openai'";
             return result;
         }
-    } else {
-        config.format = infer_api_format(config.api_url);
+    }
+
+    switch (requested) {
+        case LlmProvider::Anthropic:
+        case LlmProvider::OpenAI: {
+            const ApiFormat fixed = requested == LlmProvider::Anthropic ? ApiFormat::Anthropic : ApiFormat::OpenAI;
+            if (env_format && *env_format != fixed) {
+                result.error = "VULCAN_API_FORMAT conflicts with --provider " + std::string(to_cli_name(requested));
+                return result;
+            }
+            config.format = fixed;
+            config.provider = requested;
+            break;
+        }
+        case LlmProvider::Local:
+        case LlmProvider::Auto:
+            config.format = env_format.value_or(infer_api_format(config.api_url));
+            if (requested == LlmProvider::Local || config.local_endpoint) {
+                config.provider = LlmProvider::Local;
+            } else {
+                config.provider = config.format == ApiFormat::Anthropic ? LlmProvider::Anthropic : LlmProvider::OpenAI;
+            }
+            break;
+    }
+
+    // Local inference servers do not need a key; send one only if it is set.
+    const bool key_optional = config.provider == LlmProvider::Local || config.local_endpoint;
+    const auto key = lookup("VULCAN_API_KEY");
+    if (key && !key->empty()) {
+        if (!is_safe_header_value(*key)) {
+            result.error = "VULCAN_API_KEY contains invalid characters";
+            return result;
+        }
+        config.api_key = *key;
+    } else if (!key_optional) {
+        result.error =
+            "VULCAN_API_KEY is not set (it is optional only for local servers: use --provider local or an "
+            "http://localhost URL)";
+        return result;
     }
 
     const auto model = lookup("VULCAN_MODEL");
     if (model && !model->empty()) {
         config.model = *model;
-    } else if (config.format == ApiFormat::Anthropic) {
+    } else if (config.format == ApiFormat::Anthropic && config.provider != LlmProvider::Local) {
         config.model = std::string(kDefaultAnthropicModel);
+    } else if (config.provider == LlmProvider::Local) {
+        result.error =
+            "VULCAN_MODEL is required for local servers (e.g. the Ollama tag 'qwen2.5-coder:7b', the model "
+            "loaded in LM Studio, or any name for llama.cpp's llama-server)";
+        return result;
     } else {
         result.error = "VULCAN_MODEL is required for OpenAI-compatible endpoints";
         return result;
@@ -94,12 +146,23 @@ LlmConfigResult load_llm_config(const EnvLookup& lookup) {
     return result;
 }
 
-LlmConfigResult load_llm_config_from_environment() {
-    return load_llm_config([](const char* name) -> std::optional<std::string> {
-        // std::getenv is fine here: we only read, once, at startup.
-        if (const char* value = std::getenv(name)) return std::string(value);  // NOLINT(concurrency-mt-unsafe)
-        return std::nullopt;
-    });
+LlmConfigResult load_llm_config_from_environment(const LlmOverrides& overrides) {
+    return load_llm_config(
+        [](const char* name) -> std::optional<std::string> {
+            // std::getenv is fine here: we only read, once, at startup.
+            if (const char* value = std::getenv(name)) return std::string(value);  // NOLINT(concurrency-mt-unsafe)
+            return std::nullopt;
+        },
+        overrides);
+}
+
+std::string describe_endpoint(const LlmConfig& config) {
+    std::string out(to_display_name(config.provider));
+    out += config.format == ApiFormat::Anthropic ? " (Anthropic Messages)" : " (OpenAI-compatible)";
+    out += " at " + config.api_url + ", model " + config.model;
+    out += ", timeout " + std::to_string(config.request_timeout.count()) + "s";
+    if (config.api_key.empty()) out += ", no API key";
+    return out;
 }
 
 namespace llm_detail {
@@ -128,9 +191,9 @@ HttpRequest build_http_request(const LlmConfig& config, const Prompt& prompt) {
     request.headers.emplace_back("Content-Type", "application/json");
     request.headers.emplace_back("Accept", "application/json");
     if (config.format == ApiFormat::Anthropic) {
-        request.headers.emplace_back("x-api-key", config.api_key);
+        if (!config.api_key.empty()) request.headers.emplace_back("x-api-key", config.api_key);
         request.headers.emplace_back("anthropic-version", std::string(kAnthropicVersion));
-    } else {
+    } else if (!config.api_key.empty()) {
         request.headers.emplace_back("Authorization", "Bearer " + config.api_key);
     }
     return request;
@@ -173,6 +236,31 @@ std::optional<std::string> parse_response_text(ApiFormat format, std::string_vie
         return std::nullopt;
     }
     return content->as_string();
+}
+
+std::string describe_transport_error(const LlmConfig& config, const HttpResponse& response) {
+    const std::string detail = response.error.empty() ? std::string("unknown transport error") : response.error;
+    switch (response.error_kind) {
+        case HttpErrorKind::Connect:
+            if (config.local_endpoint) {
+                return "cannot reach the local LLM server at " + config.api_url + " (" + detail +
+                       "). Start it first, e.g. 'ollama serve' (port 11434), llama.cpp 'llama-server --port 8080', "
+                       "or LM Studio's local server (port 1234), and point VULCAN_API_URL at it";
+            }
+            return "cannot connect to " + config.api_url + " (" + detail + ")";
+        case HttpErrorKind::Timeout:
+            return "request timed out after " + std::to_string(config.request_timeout.count()) + "s (" + detail +
+                   "); large local models may need a longer --timeout";
+        case HttpErrorKind::None:
+        case HttpErrorKind::Other:
+            break;
+    }
+    return "network error: " + detail;
+}
+
+bool is_retryable_transport_error(const LlmConfig& config, const HttpResponse& response) noexcept {
+    if (!config.local_endpoint) return true;
+    return response.error_kind != HttpErrorKind::Connect && response.error_kind != HttpErrorKind::Timeout;
 }
 
 bool is_retryable_status(long status) noexcept {
@@ -218,8 +306,8 @@ LlmResponse HttpLlmClient::complete(const Prompt& prompt) {
 
         bool retryable = false;
         if (!response.transport_ok) {
-            result.error = "network error: " + response.error;
-            retryable = true;
+            result.error = llm_detail::describe_transport_error(config_, response);
+            retryable = llm_detail::is_retryable_transport_error(config_, response);
         } else {
             result.http_status = response.status;
             if (response.status >= 200 && response.status < 300) {

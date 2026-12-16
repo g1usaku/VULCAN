@@ -57,6 +57,7 @@ public:
         HttpResponse response;
         if (!is_allowed_url(request.url)) {
             response.error = "refusing non-HTTPS or malformed URL";
+            response.error_kind = HttpErrorKind::Other;
             return response;
         }
 
@@ -107,6 +108,12 @@ public:
         const CURLcode rc = curl_easy_perform(h);
         if (rc != CURLE_OK) {
             response.error = curl_easy_strerror(rc);
+            switch (rc) {
+                case CURLE_COULDNT_RESOLVE_HOST:
+                case CURLE_COULDNT_CONNECT: response.error_kind = HttpErrorKind::Connect; break;
+                case CURLE_OPERATION_TIMEDOUT: response.error_kind = HttpErrorKind::Timeout; break;
+                default: response.error_kind = HttpErrorKind::Other; break;
+            }
             return response;
         }
         curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &response.status);

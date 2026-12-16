@@ -48,6 +48,15 @@ std::string last_error(std::string_view what) {
     return std::string(what) + " failed (WinHTTP error " + std::to_string(GetLastError()) + ")";
 }
 
+HttpErrorKind classify(DWORD code) {
+    switch (code) {
+        case ERROR_WINHTTP_CANNOT_CONNECT:
+        case ERROR_WINHTTP_NAME_NOT_RESOLVED: return HttpErrorKind::Connect;
+        case ERROR_WINHTTP_TIMEOUT: return HttpErrorKind::Timeout;
+        default: return HttpErrorKind::Other;
+    }
+}
+
 class WinHttpTransport final : public IHttpTransport {
 public:
     HttpResponse post(const HttpRequest& request) override {
@@ -121,11 +130,15 @@ public:
             request.body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(request.body.data()),
             static_cast<DWORD>(request.body.size()), static_cast<DWORD>(request.body.size()), 0);
         if (!sent) {
+            const DWORD code = GetLastError();
             response.error = last_error("WinHttpSendRequest");
+            response.error_kind = classify(code);
             return response;
         }
         if (!WinHttpReceiveResponse(req.get(), nullptr)) {
+            const DWORD code = GetLastError();
             response.error = last_error("WinHttpReceiveResponse");
+            response.error_kind = classify(code);
             return response;
         }
 
