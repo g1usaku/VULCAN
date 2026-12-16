@@ -41,6 +41,7 @@ add_library(vulcan_core STATIC
     src/test_cases.cpp
     src/pipeline.cpp
     src/summary.cpp
+    src/file_io.cpp
 )
 target_include_directories(vulcan_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(vulcan_core PUBLIC cxx_std_20)
