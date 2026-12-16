@@ -12,6 +12,7 @@ add_executable(vulcan_tests
     test_process.cpp
     test_compiler_verifier.cpp
     test_diff_verifier.cpp
+    test_test_cases.cpp
     test_pipeline.cpp
     test_examples.cpp
 )

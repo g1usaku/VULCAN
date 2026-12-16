@@ -38,6 +38,7 @@ add_library(vulcan_core STATIC
     src/process.cpp
     src/compiler_verifier.cpp
     src/diff_verifier.cpp
+    src/test_cases.cpp
     src/pipeline.cpp
 )
 target_include_directories(vulcan_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
