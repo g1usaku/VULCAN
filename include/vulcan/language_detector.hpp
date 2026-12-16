@@ -29,4 +29,12 @@ struct LanguageScores {
 /// Returns Auto only if neither signal is conclusive.
 [[nodiscard]] SourceLanguage detect_language(const std::filesystem::path& path, std::string_view source);
 
+/// Structural pre-processing for a known language: assembly architecture /
+/// syntax / OS / calling convention (see asm_analyzer.hpp) and Python / Ruby
+/// construct hints (see source_hints.hpp). Fields set in `overrides` (for
+/// example a `--arch arm64` choice) win over detection, and dependent fields
+/// such as the calling convention are re-derived to stay consistent.
+[[nodiscard]] SourceMetadata analyze_source(SourceLanguage language, std::string_view source,
+                                            const SourceMetadata& overrides = {});
+
 }  // namespace vulcan
