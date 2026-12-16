@@ -2,6 +2,7 @@
 #include "test_framework.hpp"
 #include "vulcan/language_detector.hpp"
 #include "vulcan/prompt_builder.hpp"
+#include "vulcan/test_cases.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -97,4 +98,16 @@ TEST_CASE("examples: sample_arm64.s is AArch64 for Linux") {
     const Prompt prompt = build_transpile_prompt(SourceLanguage::Assembly, src, meta);
     CHECK(prompt.system.find("AArch64 (ARM64) specifics") != std::string::npos);
     CHECK(prompt.user.find("arch=\"arm64\"") != std::string::npos);
+}
+
+TEST_CASE("examples: stats test inputs load from JSON and from a directory") {
+    const auto json = vulcan::load_test_cases(std::string(VULCAN_EXAMPLES_DIR) + "/stats_tests.json");
+    REQUIRE(json.ok());
+    CHECK(json.cases.size() == 5);
+    const auto dir = vulcan::load_test_cases(std::string(VULCAN_EXAMPLES_DIR) + "/tests/stats");
+    REQUIRE(dir.ok());
+    REQUIRE(dir.cases.size() == 2);
+    CHECK(dir.cases[0].name == "empty");
+    CHECK(dir.cases[0].expected_exit_code == std::optional<int>(1));
+    CHECK(detect_language("stats.py", read_example("stats.py")) == SourceLanguage::Python);
 }
