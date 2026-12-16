@@ -1,7 +1,8 @@
 # CLAUDE.md — VULCAN (`vulcan-cpp`)
 
 VULCAN is a modular C++20 command-line transpiler and code lifter. It translates
-Python, Ruby and x86-64 Assembly into clean, idiomatic, compilable C++20 by
+Python, Ruby and Assembly (x86-64, AArch64, ARM32) into clean, idiomatic,
+compilable C++20 by
 asking an LLM for a translation, compiling the result with a real C++ compiler,
 and feeding compiler diagnostics back to the LLM in a self-healing repair loop.
 
@@ -12,6 +13,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release   # Linux/macOS need libcurl dev 
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ./build/vulcan --input examples/sample.py --output out.cpp
+./build/vulcan --input examples/sample_arm64.s --arch arm64 --output out.cpp
 ```
 
 Windows (Developer PowerShell for VS 2022): see `README.md`. Windows builds use
@@ -25,11 +27,33 @@ WinHTTP, POSIX builds use libcurl. No other third-party dependencies.
 | `src/*.cpp` | Module implementations; platform code lives in `*_curl.cpp`, `*_winhttp.cpp`, `*_posix.cpp`, `*_win32.cpp` |
 | `src/main.cpp` | CLI entry point only (argument parsing, file I/O, exit codes) |
 | `tests/` | Dependency-free unit tests run by CTest (`vulcan_tests`) |
-| `examples/` | Sample inputs (`sample.py`, `sample.rb`, `sample.asm`) |
+| `examples/` | Sample inputs (`sample.py`, `sample.rb`, `sample.asm`, `sample_arm64.s`); expected outputs in `examples/README.md` |
 
-Module pipeline: `language_detector` → `prompt_builder` → `llm_client`
-(over `http_transport`) → `compiler_verifier` (over `process`) → `pipeline`
-repair loop. `json` is the minimal in-house JSON reader/escaper.
+Module pipeline: `language_detector` (+ `analyze_source` pre-processing via
+`asm_analyzer`/`asm_lexer` and `source_hints`) → `prompt_builder` (texts from
+`language_profiles`, split into `profile_python.cpp`, `profile_ruby.cpp`,
+`profile_assembly.cpp`) → `llm_client` (over `http_transport`) →
+`compiler_verifier` (over `process`) → `pipeline` repair loop. `json` is the
+minimal in-house JSON reader/escaper.
+
+Stage 2 data flow: `TranspileRequest::metadata` carries caller overrides (e.g.
+`--arch arm64`); the pipeline fills the rest via `analyze_source()` and passes
+the resulting `SourceMetadata` into every transpile and repair prompt, where
+it selects the architecture specialisation and renders a `<structural_hints>`
+block. `TranspileResult::metadata` reports what was used.
+
+## Language profiles
+
+- Profile texts live in `src/profile_*.cpp` as raw string literals; keep each
+  literal well under 16 KB (MSVC limit) and split it if it grows.
+- Every profile has a worked example; its C++ must compile cleanly with
+  `-std=c++20 -Wall -Wextra` (check by hand when you edit one).
+- Adding a `Construct`: extend the enum and `to_id` in `types`, detect it in
+  `source_hints`, add notes in `python_construct_note`/`ruby_construct_note`
+  (switches are exhaustive, so `-Wswitch` flags omissions), add tests.
+- Adding an architecture: extend `AsmArchitecture`, the scoring tables in
+  `asm_analyzer`/`asm_lexer`, `default_calling_convention`, a specialisation
+  and example in `profile_assembly.cpp`, `parse_asm_architecture`, tests.
 
 ## Architecture rules (mandatory)
 
