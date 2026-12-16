@@ -67,29 +67,50 @@ std::optional<std::filesystem::path> find_executable(std::string_view name) {
     return std::nullopt;
 }
 
-ProcessResult run_process(const std::vector<std::string>& argv, const std::filesystem::path& working_dir,
-                          std::chrono::seconds timeout, std::size_t max_output_bytes) {
+ProcessResult run_process(const ProcessSpec& spec) {
     ProcessResult result;
-    if (argv.empty()) {
+    if (spec.argv.empty()) {
         result.error = "empty argument vector";
         return result;
     }
 
-    int fds[2];
-    if (::pipe(fds) != 0) {
+    int out_fds[2];
+    if (::pipe(out_fds) != 0) {
         result.error = std::string("pipe failed: ") + std::strerror(errno);
         return result;
     }
-    FileDescriptor read_end(fds[0]);
-    FileDescriptor write_end(fds[1]);
-    ::fcntl(read_end.get(), F_SETFD, FD_CLOEXEC);
+    FileDescriptor out_read(out_fds[0]);
+    FileDescriptor out_write(out_fds[1]);
+    ::fcntl(out_read.get(), F_SETFD, FD_CLOEXEC);
+
+    FileDescriptor err_read;
+    FileDescriptor err_write;
+    if (spec.separate_stderr) {
+        int err_fds[2];
+        if (::pipe(err_fds) != 0) {
+            result.error = std::string("pipe failed: ") + std::strerror(errno);
+            return result;
+        }
+        err_read.reset(err_fds[0]);
+        err_write.reset(err_fds[1]);
+        ::fcntl(err_read.get(), F_SETFD, FD_CLOEXEC);
+    }
+
+    // stdin: the payload file (opened before fork so failures are reported) or /dev/null.
+    const std::string stdin_file = spec.stdin_path.empty() ? std::string("/dev/null") : spec.stdin_path.string();
+    FileDescriptor stdin_fd(::open(stdin_file.c_str(), O_RDONLY | O_CLOEXEC));
+    if (stdin_fd.get() < 0) {
+        result.error = "cannot open stdin file " + stdin_file + ": " + std::strerror(errno);
+        return result;
+    }
 
     // Build argv for execv before forking (no allocation after fork).
     std::vector<char*> c_argv;
-    c_argv.reserve(argv.size() + 1);
-    for (const auto& arg : argv) c_argv.push_back(const_cast<char*>(arg.c_str()));
+    c_argv.reserve(spec.argv.size() + 1);
+    for (const auto& arg : spec.argv) c_argv.push_back(const_cast<char*>(arg.c_str()));
     c_argv.push_back(nullptr);
-    const std::string dir = working_dir.string();
+    const std::string dir = spec.working_dir.string();
+    const int stderr_target = spec.separate_stderr ? err_write.get() : out_write.get();
 
     const pid_t pid = ::fork();
     if (pid < 0) {
@@ -97,40 +118,59 @@ ProcessResult run_process(const std::vector<std::string>& argv, const std::files
         return result;
     }
     if (pid == 0) {
-        // Child: redirect stdout/stderr into the pipe, stdin from /dev/null.
+        // Child: dup2 clears FD_CLOEXEC on the targets, everything else closes on exec.
         ::setpgid(0, 0);
-        const int devnull = ::open("/dev/null", O_RDONLY);
-        if (devnull >= 0) ::dup2(devnull, STDIN_FILENO);
-        ::dup2(write_end.get(), STDOUT_FILENO);
-        ::dup2(write_end.get(), STDERR_FILENO);
+        ::dup2(stdin_fd.get(), STDIN_FILENO);
+        ::dup2(out_write.get(), STDOUT_FILENO);
+        ::dup2(stderr_target, STDERR_FILENO);
         if (!dir.empty() && ::chdir(dir.c_str()) != 0) ::_exit(126);
         ::execv(c_argv[0], c_argv.data());
         ::_exit(127);
     }
 
-    write_end.reset();
+    out_write.reset();
+    err_write.reset();
+    stdin_fd.reset();
     result.launched = true;
 
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    struct Stream {
+        int fd;
+        std::string* sink;
+        bool open;
+    };
+    Stream streams[2] = {{out_read.get(), &result.output, true},
+                         {err_read.get(), &result.error_output, err_read.get() >= 0}};
+
+    const auto deadline = std::chrono::steady_clock::now() + spec.timeout;
     char buffer[4096];
-    bool open = true;
-    while (open) {
+    while (streams[0].open || streams[1].open) {
         const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now());
         if (remaining.count() <= 0) {
             result.timed_out = true;
             break;
         }
-        pollfd pfd{read_end.get(), POLLIN, 0};
-        const int ready = ::poll(&pfd, 1, static_cast<int>(std::min<long long>(remaining.count(), 1000)));
+        pollfd pfds[2];
+        nfds_t count = 0;
+        Stream* polled[2] = {nullptr, nullptr};
+        for (Stream& stream : streams) {
+            if (!stream.open) continue;
+            pfds[count] = pollfd{stream.fd, POLLIN, 0};
+            polled[count++] = &stream;
+        }
+        const int ready = ::poll(pfds, count, static_cast<int>(std::min<long long>(remaining.count(), 1000)));
         if (ready < 0 && errno == EINTR) continue;
         if (ready <= 0) continue;
-        const ssize_t n = ::read(read_end.get(), buffer, sizeof(buffer));
-        if (n > 0) {
-            const auto room = max_output_bytes > result.output.size() ? max_output_bytes - result.output.size() : 0;
-            result.output.append(buffer, std::min(static_cast<std::size_t>(n), room));
-        } else if (n == 0 || (n < 0 && errno != EINTR)) {
-            open = false;
+        for (nfds_t i = 0; i < count; ++i) {
+            if (pfds[i].revents == 0) continue;
+            const ssize_t n = ::read(polled[i]->fd, buffer, sizeof(buffer));
+            if (n > 0) {
+                std::string& sink = *polled[i]->sink;
+                const auto room = spec.max_output_bytes > sink.size() ? spec.max_output_bytes - sink.size() : 0;
+                sink.append(buffer, std::min(static_cast<std::size_t>(n), room));
+            } else if (n == 0 || (n < 0 && errno != EINTR)) {
+                polled[i]->open = false;
+            }
         }
     }
 
@@ -140,7 +180,9 @@ ProcessResult run_process(const std::vector<std::string>& argv, const std::files
     while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
     result.exit_code = result.timed_out ? -1 : decode_status(status);
-    if (result.exit_code == 127 && result.output.empty()) result.error = "failed to execute " + argv[0];
+    if (result.exit_code == 127 && result.output.empty() && result.error_output.empty()) {
+        result.error = "failed to execute " + spec.argv[0];
+    }
     return result;
 }
 
