@@ -24,6 +24,7 @@ option(VULCAN_STATIC_RUNTIME "MinGW: link libstdc++/libgcc statically for a self
 add_library(vulcan_core STATIC
     src/types.cpp
     src/language_detector.cpp
+    src/asm_analyzer.cpp
     src/json.cpp
     src/prompt_builder.cpp
     src/http_transport.cpp
