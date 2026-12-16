@@ -25,6 +25,7 @@ add_library(vulcan_core STATIC
     src/types.cpp
     src/language_detector.cpp
     src/asm_analyzer.cpp
+    src/source_hints.cpp
     src/json.cpp
     src/prompt_builder.cpp
     src/http_transport.cpp

@@ -3,6 +3,7 @@ add_executable(vulcan_tests
     test_types.cpp
     test_language_detector.cpp
     test_asm_analyzer.cpp
+    test_source_hints.cpp
     test_json.cpp
     test_prompt_builder.cpp
     test_http_transport.cpp
