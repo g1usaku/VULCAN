@@ -9,6 +9,7 @@ add_executable(vulcan_tests
     test_prompt_builder.cpp
     test_http_transport.cpp
     test_llm_client.cpp
+    test_llm_local.cpp
     test_process.cpp
     test_compiler_verifier.cpp
     test_diff_verifier.cpp
