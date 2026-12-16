@@ -11,6 +11,7 @@ add_executable(vulcan_tests
     test_llm_client.cpp
     test_process.cpp
     test_compiler_verifier.cpp
+    test_diff_verifier.cpp
     test_pipeline.cpp
     test_examples.cpp
 )
