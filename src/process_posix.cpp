@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 namespace vulcan {
 namespace {
@@ -36,6 +37,22 @@ private:
 bool is_executable_file(const std::filesystem::path& path) {
     struct stat info {};
     return ::stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode) && ::access(path.c_str(), X_OK) == 0;
+}
+
+/// Serialises "create descriptors -> mark close-on-exec -> fork" across
+/// threads. Without it a fork from another worker (batch --jobs) could inherit
+/// a pipe write end before FD_CLOEXEC is set, and that pipe would then never
+/// report EOF until the unrelated child exits.
+std::mutex& spawn_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+bool make_cloexec_pipe(int fds[2]) {
+    if (::pipe(fds) != 0) return false;
+    ::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    ::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    return true;
 }
 
 int decode_status(int status) {
@@ -74,26 +91,27 @@ ProcessResult run_process(const ProcessSpec& spec) {
         return result;
     }
 
+    // Held until fork() returns; released before the (long) read loop.
+    std::unique_lock spawn_lock(spawn_mutex());
+
     int out_fds[2];
-    if (::pipe(out_fds) != 0) {
+    if (!make_cloexec_pipe(out_fds)) {
         result.error = std::string("pipe failed: ") + std::strerror(errno);
         return result;
     }
     FileDescriptor out_read(out_fds[0]);
     FileDescriptor out_write(out_fds[1]);
-    ::fcntl(out_read.get(), F_SETFD, FD_CLOEXEC);
 
     FileDescriptor err_read;
     FileDescriptor err_write;
     if (spec.separate_stderr) {
         int err_fds[2];
-        if (::pipe(err_fds) != 0) {
+        if (!make_cloexec_pipe(err_fds)) {
             result.error = std::string("pipe failed: ") + std::strerror(errno);
             return result;
         }
         err_read.reset(err_fds[0]);
         err_write.reset(err_fds[1]);
-        ::fcntl(err_read.get(), F_SETFD, FD_CLOEXEC);
     }
 
     // stdin: the payload file (opened before fork so failures are reported) or /dev/null.
@@ -113,12 +131,14 @@ ProcessResult run_process(const ProcessSpec& spec) {
     const int stderr_target = spec.separate_stderr ? err_write.get() : out_write.get();
 
     const pid_t pid = ::fork();
+    if (pid != 0) spawn_lock.unlock();  // parent (or failed fork); the child execs or _exits
     if (pid < 0) {
         result.error = std::string("fork failed: ") + std::strerror(errno);
         return result;
     }
     if (pid == 0) {
         // Child: dup2 clears FD_CLOEXEC on the targets, everything else closes on exec.
+        // (The copied spawn mutex is never touched here: only async-signal-safe calls follow.)
         ::setpgid(0, 0);
         ::dup2(stdin_fd.get(), STDIN_FILENO);
         ::dup2(out_write.get(), STDOUT_FILENO);

@@ -1,8 +1,12 @@
 #include "test_framework.hpp"
 #include "vulcan/process.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <thread>
+#include <vector>
 
 TEST_CASE("quote_windows_argument follows CommandLineToArgvW rules") {
     CHECK(vulcan::quote_windows_argument("simple") == "simple");
@@ -27,6 +31,44 @@ TEST_CASE("run_process passes arguments verbatim without a shell") {
     CHECK(r.launched);
     CHECK(r.exit_code == 0);
     CHECK(r.output == "a; rm -rf /tmp/x $(id) `whoami`\n");
+}
+
+TEST_CASE("run_process is safe to call from several threads at once") {
+    // Batch mode (--jobs) spawns compilers and binaries concurrently. A pipe
+    // leaked into a sibling's long-running child would delay EOF until that
+    // child exits, so short runs must stay fast while slow ones are running.
+    const auto echo = vulcan::find_executable("echo");
+    const auto sleep = vulcan::find_executable("sleep");
+    REQUIRE(echo.has_value());
+    REQUIRE(sleep.has_value());
+
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> sleepers;
+    for (int t = 0; t < 12; ++t) {
+        sleepers.emplace_back([&] {
+            while (!stop) (void)vulcan::run_process({sleep->string(), "1"}, {}, std::chrono::seconds{10});
+        });
+    }
+
+    std::atomic<int> wrong{0};
+    std::atomic<int> slow{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&, t] {
+            for (int i = 0; i < 25; ++i) {
+                const std::string token = std::to_string(t) + "-" + std::to_string(i);
+                const auto start = std::chrono::steady_clock::now();
+                const auto r = vulcan::run_process({echo->string(), token}, {}, std::chrono::seconds{10});
+                if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds{800}) ++slow;
+                if (r.exit_code != 0 || r.output != token + "\n") ++wrong;
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    stop = true;
+    for (auto& s : sleepers) s.join();
+    CHECK(wrong == 0);
+    CHECK(slow == 0);
 }
 
 TEST_CASE("run_process reports exit codes and timeouts") {
