@@ -29,6 +29,10 @@ add_library(vulcan_core STATIC
     src/source_hints.cpp
     src/json.cpp
     src/prompt_builder.cpp
+    src/language_profiles.cpp
+    src/profile_python.cpp
+    src/profile_ruby.cpp
+    src/profile_assembly.cpp
     src/http_transport.cpp
     src/llm_client.cpp
     src/process.cpp

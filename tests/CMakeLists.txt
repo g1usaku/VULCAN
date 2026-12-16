@@ -5,6 +5,7 @@ add_executable(vulcan_tests
     test_asm_analyzer.cpp
     test_source_hints.cpp
     test_json.cpp
+    test_language_profiles.cpp
     test_prompt_builder.cpp
     test_http_transport.cpp
     test_llm_client.cpp
