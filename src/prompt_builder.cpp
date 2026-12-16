@@ -150,6 +150,112 @@ Prompt build_repair_prompt(SourceLanguage language, std::string_view source, std
     return {std::move(system), std::move(user)};
 }
 
+Prompt build_test_generation_prompt(SourceLanguage language, std::string_view source,
+                                    const SourceMetadata& metadata) {
+    std::string system =
+        "You are VULCAN's test engineer. You design small, deterministic black-box tests that compare a "
+        "program with its C++20 translation by feeding both the same standard input and command-line "
+        "arguments and comparing standard output and exit status.\n\n"
+        "Rules:\n"
+        "1. Propose between 3 and 5 test cases. Cover the normal path and edge cases: empty input, "
+        "boundary values (0, 1, the largest values the program handles), negative numbers, and "
+        "whitespace or formatting corner cases the program actually reads.\n"
+        "2. Every test must be deterministic: no reliance on time, randomness, the environment, files, "
+        "the network or hash/set iteration order.\n"
+        "3. Only use inputs the program can handle without hanging; keep each payload under 1 KB.\n"
+        "4. If the program reads no input, still give at least one case with an empty \"stdin\".\n"
+        "5. Reply with exactly one ```json fenced block and nothing else, shaped as:\n"
+        "{\"test_cases\": [{\"name\": \"short label\", \"stdin\": \"text fed to stdin\", "
+        "\"args\": [\"optional\", \"cli\", \"args\"], \"expected_stdout\": \"what the original "
+        "prints\", \"expected_exit_code\": 0}]}\n"
+        "Use JSON string escapes (\\n) for newlines. Expected values are your best prediction of the "
+        "ORIGINAL program's behaviour.";
+
+    std::string user;
+    user.reserve(source.size() + 1024);
+    user += "Design behavioural test cases for this ";
+    user += describe_source(language, metadata);
+    user += " program.\n\n";
+    append_hints_and_source(user, "source", language, metadata, source);
+    user += "Respond with only the ```json block.";
+    return {std::move(system), std::move(user)};
+}
+
+namespace {
+
+void append_quoted(std::string& out, std::string_view tag, std::string_view text) {
+    out += "<";
+    out += tag;
+    out += ">\n";
+    out += truncate_diagnostics(text, kMaxQuotedOutputChars);
+    if (!text.empty() && !text.ends_with('\n')) out += '\n';
+    out += "</";
+    out += tag;
+    out += ">\n";
+}
+
+}  // namespace
+
+Prompt build_behavior_repair_prompt(SourceLanguage language, std::string_view source, std::string_view cpp_code,
+                                    std::span<const TestCaseOutcome> failures, std::string_view oracle,
+                                    const SourceMetadata& metadata) {
+    std::string system = build_system_prompt(language, metadata);
+    system +=
+        "\n\nYou are now repairing a translation that compiles but behaves differently from the original "
+        "program. Find the semantic discrepancy (integer division and modulo rounding, overflow, "
+        "formatting of numbers and floats, whitespace and newlines, input parsing, iteration order, "
+        "exit status, error handling) and fix it so the C++ program prints exactly what the original "
+        "prints for every input, not only the cases shown. Return the full corrected translation unit "
+        "(not a diff).";
+
+    std::string user;
+    user.reserve(source.size() + cpp_code.size() + 4096);
+    user += "The C++20 translation below of a ";
+    user += describe_source(language, metadata);
+    user += " program compiles, but differential testing against `";
+    user += oracle;
+    user += "` found ";
+    user += std::to_string(failures.size());
+    user += " failing test case(s).\n\n";
+    append_hints_and_source(user, "original_source", language, metadata, source);
+    user += "<current_cpp>\n";
+    user += cpp_code;
+    if (!cpp_code.ends_with('\n')) user += '\n';
+    user += "</current_cpp>\n\n";
+
+    const std::size_t shown = std::min(failures.size(), kMaxRepairCases);
+    for (std::size_t i = 0; i < shown; ++i) {
+        const TestCaseOutcome& failure = failures[i];
+        user += "<failing_test name=\"";
+        user += failure.name;
+        user += "\">\n";
+        if (!failure.args.empty()) {
+            user += "<args>";
+            for (std::size_t a = 0; a < failure.args.size(); ++a) {
+                if (a > 0) user += ' ';
+                user += '"';
+                user += failure.args[a];
+                user += '"';
+            }
+            user += "</args>\n";
+        }
+        append_quoted(user, "stdin", failure.stdin_data);
+        append_quoted(user, "expected_stdout", failure.expected_stdout);
+        append_quoted(user, "actual_cpp_stdout", failure.actual_stdout);
+        user += "<expected_exit_code>" + std::to_string(failure.expected_exit_code) + "</expected_exit_code>\n";
+        user += "<actual_exit_code>" + std::to_string(failure.actual_exit_code) + "</actual_exit_code>\n";
+        if (failure.timed_out) user += "<note>The C++ program timed out (possible infinite loop or blocking read).</note>\n";
+        if (!failure.actual_stderr.empty()) append_quoted(user, "actual_cpp_stderr", failure.actual_stderr);
+        if (!failure.detail.empty()) user += "<difference>" + failure.detail + "</difference>\n";
+        user += "</failing_test>\n\n";
+    }
+    if (failures.size() > shown) {
+        user += "(" + std::to_string(failures.size() - shown) + " more failing case(s) not shown.)\n\n";
+    }
+    user += "Return only the corrected ```cpp code block.";
+    return {std::move(system), std::move(user)};
+}
+
 std::string truncate_diagnostics(std::string_view diagnostics, std::size_t max_chars) {
     if (diagnostics.size() <= max_chars) return std::string(diagnostics);
     constexpr std::string_view kMarker = "\n... [diagnostics truncated] ...\n";
@@ -172,6 +278,20 @@ std::string extract_cpp_code(std::string_view reply) {
     if (!blocks.empty()) return std::string(trim(blocks.front().body)) + "\n";
     const auto trimmed = trim(reply);
     return trimmed.empty() ? std::string{} : std::string(trimmed) + "\n";
+}
+
+std::string extract_json_block(std::string_view reply) {
+    const auto blocks = find_fenced_blocks(reply);
+    for (const auto& block : blocks) {
+        if (block.tag == "json") return std::string(trim(block.body));
+    }
+    if (!blocks.empty()) return std::string(trim(blocks.front().body));
+    const auto open = reply.find_first_of("[{");
+    const auto close = reply.find_last_of("]}");
+    if (open == std::string_view::npos || close == std::string_view::npos || close < open) {
+        return std::string(trim(reply));
+    }
+    return std::string(reply.substr(open, close - open + 1));
 }
 
 }  // namespace vulcan
