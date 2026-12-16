@@ -16,6 +16,8 @@ ctest --test-dir build --output-on-failure
 ./build/vulcan --input examples/sample_arm64.s --arch arm64 --output out.cpp
 ./build/vulcan --input examples/stats.py --test-inputs examples/stats_tests.json --output out.cpp
 ./build/vulcan --input examples/stats.py --auto-tests --output out.cpp
+./build/vulcan --provider local --input examples/sample.py            # Ollama on localhost, no key
+./build/vulcan --input-dir examples --output-dir out --exclude tests --jobs 4 --report out/report.md
 ```
 
 Windows (Developer PowerShell for VS 2022): see `README.md`. Windows builds use
@@ -27,7 +29,7 @@ WinHTTP, POSIX builds use libcurl. No other third-party dependencies.
 |------|---------|
 | `include/vulcan/*.hpp` | Public headers, one per module |
 | `src/*.cpp` | Module implementations; platform code lives in `*_curl.cpp`, `*_winhttp.cpp`, `*_posix.cpp`, `*_win32.cpp` |
-| `src/main.cpp` | CLI entry point only (argument parsing, file I/O, exit codes) |
+| `src/main.cpp` | CLI entry point only (single-file vs batch dispatch, file I/O, exit codes); parsing lives in `cli_options` |
 | `tests/` | Dependency-free unit tests run by CTest (`vulcan_tests`) |
 | `examples/` | Sample inputs (`sample.py`, `sample.rb`, `sample.asm`, `sample_arm64.s`, stdin-driven `stats.py`) and Stage 3 test inputs (`stats_tests.json`, `tests/stats/`); expected outputs in `examples/README.md` |
 
@@ -38,7 +40,10 @@ Module pipeline: `language_detector` (+ `analyze_source` pre-processing via
 `compiler_verifier` (over `process`) → `pipeline` repair loop → (Stage 3)
 `diff_verifier` differential tests → behavioural repair loop. `test_cases`
 loads `--test-inputs` and parses LLM-generated cases; `summary` renders the CLI
-tables. `json` is the minimal in-house JSON reader/escaper.
+tables. `json` is the minimal in-house JSON reader/escaper. Stage 4 adds
+`cli_options` (parsing/validation/--help), `file_io` (validated source
+read, output write), `batch_runner` (`batch_scan.cpp`: scan/excludes/mirroring;
+`batch_runner.cpp`: worker pool) and `report_writer` (batch table, JSON, Markdown).
 
 Stage 2 data flow: `TranspileRequest::metadata` carries caller overrides (e.g.
 `--arch arm64`); the pipeline fills the rest via `analyze_source()` and passes
@@ -60,6 +65,17 @@ only oracle; `BehaviorTestCase::expected_stdout` is used only when there is no
 runtime and every case has a *trusted* (user-supplied) expectation — LLM-generated
 expectations are never trusted. Results land in `TranspileResult::behavior`
 plus `diff_passed`/`test_cases_run`/`mismatch_details`. CLI exit code 3 = behaviour mismatch.
+
+Stage 4 data flow: `load_llm_config(lookup, LlmOverrides{provider, timeout})`
+resolves `LlmConfig::provider` (never `Auto`) and `local_endpoint`
+(`is_loopback_url`); the key is optional only for local servers, and auth
+headers are omitted when it is empty. `HttpResponse::error_kind`
+(Connect/Timeout/Other) lets the client fail fast with a hint when a local
+server is down or slower than `--timeout`. Batch mode: `scan_directory()` ->
+`BatchRunner::run()` with a `TranspilerFactory` called once per worker (each
+worker owns its `HttpLlmClient`; `CompilerVerifier`/`DiffVerifier` are shared
+const) -> `BatchReport` -> `render_batch_table` / `write_report`. Batch exit
+code: 2 if any file failed, 3 if every failure was a behaviour mismatch.
 
 ## Language profiles
 
@@ -85,8 +101,10 @@ plus `diff_passed`/`test_cases_run`/`mismatch_details`. CLI exit code 3 = behavi
 - **Zero hardcoded secrets.** All API configuration comes from environment
   variables only: `VULCAN_API_KEY`, `VULCAN_API_URL`, `VULCAN_MODEL`
   (optional: `VULCAN_API_FORMAT=anthropic|openai`, `VULCAN_CXX`,
-  `VULCAN_PYTHON`, `VULCAN_RUBY`). Never log the
-  API key; never commit `.env` files or keys in examples/tests.
+  `VULCAN_PYTHON`, `VULCAN_RUBY`). `VULCAN_API_KEY` may be empty only for
+  loopback / `--provider local` endpoints. Never log the
+  API key (`describe_endpoint` is the only loggable view of `LlmConfig`);
+  never commit `.env` files or keys in examples/tests.
 - **No shell, ever, for external processes.** Compilers, reference
   interpreters and generated binaries are launched with an
   argument vector (`fork`/`execv` on POSIX, `CreateProcessW` with escaped
@@ -101,6 +119,12 @@ plus `diff_passed`/`test_cases_run`/`mismatch_details`. CLI exit code 3 = behavi
   freshly created unique directory under the system temp dir and are removed by
   RAII. Reject CR/LF in HTTP header values; only `https` URLs (plain `http`
   allowed for `localhost`/`127.0.0.1` only).
+- **Concurrency (batch `--jobs`).** Workers share nothing mutable: one
+  `ILlmClient` per worker via the factory, one result slot per file, console
+  callbacks serialised by the runner. POSIX `run_process` creates
+  close-on-exec pipes and forks under one mutex so siblings never inherit each
+  other's pipes; keep that when touching `process_posix.cpp` (Windows relies on
+  `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`). Batch scans never follow symlinks.
 - **Modern C++ style.** RAII for every resource, no raw `new`/`delete`, STL
   containers, `std::string_view`/`std::span` for non-owning views,
   `[[nodiscard]]` on fallible results, `enum class`, no exceptions across module
