@@ -10,13 +10,16 @@ clean, idiomatic, compilable **C++20**, and proves the output compiles:
 4. **Request** the translation over HTTPS, with exponential backoff, jitter and `Retry-After` support.
 5. **Verify** by compiling the result with your real C++ compiler (`cl`, `g++` or `clang++`) in an isolated temp directory.
 6. **Self-heal**: on failure, the compiler's diagnostics go back to the LLM in a repair prompt, up to `--max-retries` rounds (default 3).
+7. **Verify behaviour** (optional, Stage 3): link the C++ into a binary, run it and the original program (`python3`/`python` or `ruby`) on the same stdin payloads and arguments with strict timeouts, and compare normalised stdout and exit codes.
+8. **Repair semantics**: when outputs differ, the failing input, the expected output and the actual C++ output go back to the LLM, up to `--behavior-retries` rounds (default 2).
 
-Only code that compiles is written to `--output`.
+Only code that compiles (and, with `--verify-behavior`, behaves like the original) is written to `--output`.
 
 ```
-source.py ──► detector ──► analyzer ──► profile prompt ──► LLM ──► compiler ──► out.cpp
-                                                             ▲          │ errors
-                                                             └─ repair ◄┘
+source.py ──► detector ──► analyzer ──► profile prompt ──► LLM ──► compiler ──► diff tests ──► out.cpp
+                                                             ▲          │ errors      │ mismatches
+                                                             ├─ repair ◄┘             │
+                                                             └─ semantic repair ◄─────┘
 ```
 
 ## Requirements
@@ -92,6 +95,8 @@ the API key is never logged.
 | `VULCAN_MODEL` | Anthropic: no, OpenAI: yes | Model name. Defaults to `claude-sonnet-5-5` for Anthropic |
 | `VULCAN_API_FORMAT` | no | `anthropic` or `openai`; overrides the format inferred from the URL (useful behind gateways) |
 | `VULCAN_CXX` | no | Compiler used for verification (`cl`, `g++`, `clang++` or a path to one). Default: first of `cl`, `clang++`, `g++` on Windows; `g++`, `clang++` elsewhere |
+| `VULCAN_PYTHON` | no | Reference Python for `--verify-behavior` (name or path). Default: `python`, then `python3` on Windows; `python3`, then `python` elsewhere |
+| `VULCAN_RUBY` | no | Reference Ruby for `--verify-behavior` (name or path). Default: `ruby` |
 
 PowerShell (current session only):
 
@@ -120,7 +125,8 @@ $env:VULCAN_API_KEY = "local"
 
 ```text
 vulcan --input <path> [--output <path>] [--lang auto|python|ruby|asm] [--arch auto|x86-64|arm64|arm32]
-       [--max-retries <n>] [--verbose]
+       [--max-retries <n>] [--verify-behavior] [--test-inputs <json_or_dir>] [--auto-tests]
+       [--behavior-retries <n>] [--test-timeout <s>] [--verbose]
 ```
 
 | Option | Description |
@@ -130,6 +136,12 @@ vulcan --input <path> [--output <path>] [--lang auto|python|ruby|asm] [--arch au
 | `-l, --lang <lang>` | `auto` (default), `python`, `ruby`, `asm`, or an architecture name (`x86-64`, `arm64`, `arm32`), which implies `asm` |
 | `-a, --arch <arch>` | Assembly architecture: `auto` (default, detected from registers/mnemonics/directives), `x86-64`, `arm64` (AArch64), `arm32` (A32/Thumb) |
 | `-r, --max-retries <n>` | Compiler-feedback repair rounds, 0 to 10 (default 3) |
+| `--verify-behavior` | Differentially test the compiled C++ against the original program. On by default with `--test-inputs` or `--auto-tests`; on its own it auto-generates tests |
+| `--no-verify-behavior` | Turn behavioural verification off even if test inputs are given |
+| `-t, --test-inputs <json_or_dir>` | Test cases: a JSON file, inline JSON, or a directory of `<name>.in` (+ optional `.args`, `.out`, `.exit`) files. See [Behavioural verification](#behavioural-verification-stage-3) |
+| `--auto-tests` | Ask the LLM for 3 to 5 deterministic test cases (normal, empty, boundary and negative inputs) |
+| `--behavior-retries <n>` | Behavioural repair rounds, 0 to 10 (default 2) |
+| `--test-timeout <s>` | Per-run timeout for the original program and the C++ binary, 1 to 300 seconds (default 10) |
 | `-v, --verbose` | Progress on stderr |
 | `-h, --help` / `--version` | Help / version |
 
@@ -146,16 +158,104 @@ cl /nologo /std:c++20 /EHsc sample_py.cpp
 .\sample_py.exe
 ```
 
+Behavioural verification (PowerShell):
+
+```powershell
+# Let the LLM propose 3-5 test inputs, then compare python vs. the C++ binary
+.\build\Release\vulcan.exe --input examples\stats.py --output stats.cpp --auto-tests
+
+# Use your own test inputs: a JSON file ...
+.\build\Release\vulcan.exe --input examples\stats.py --output stats.cpp --test-inputs examples\stats_tests.json
+
+# ... a directory of <name>.in / <name>.out / <name>.args / <name>.exit files ...
+.\build\Release\vulcan.exe --input examples\stats.py --output stats.cpp --test-inputs examples\tests\stats
+
+# ... or inline JSON (PowerShell 7.3+; Windows PowerShell 5.1 strips the inner quotes, so use a file there)
+.\build\Release\vulcan.exe --input examples\stats.py --output stats.cpp `
+    --test-inputs '[{"name": "negatives", "stdin": "-7 2\n"}, {"name": "empty", "stdin": ""}]'
+
+# Ruby with auto-generated tests, more repair rounds and a tighter timeout
+.\build\Release\vulcan.exe --input examples\sample.rb --output sample_rb.cpp --verify-behavior `
+    --behavior-retries 3 --test-timeout 5
+
+# Use a specific interpreter as the reference
+$env:VULCAN_PYTHON = "C:\Python312\python.exe"
+.\build\Release\vulcan.exe --input examples\stats.py --output stats.cpp --verify-behavior
+
+# Exit code 3 means the C++ still behaves differently from the original
+if ($LASTEXITCODE -eq 3) { Write-Host "behavioural mismatch, see the summary table" }
+```
+
 Linux / macOS:
 
 ```bash
 ./build/vulcan -i examples/sample.py -o sample_py.cpp -v
 g++ -std=c++20 sample_py.cpp -o sample_py && ./sample_py
+./build/vulcan -i examples/stats.py -o stats.cpp --test-inputs examples/stats_tests.json
 ```
 
 Exit codes: `0` success, `2` translation still failed after all repairs (the
-last diagnostics are printed), `64` bad arguments, `66` bad input file, `74`
-output error, `78` missing configuration or compiler.
+last diagnostics are printed), `3` the C++ compiles but still behaves
+differently from the original after all behavioural repairs, `64` bad
+arguments, `66` bad input file or test inputs, `74` output error, `78` missing
+configuration or compiler.
+
+## Behavioural verification (Stage 3)
+
+With `--verify-behavior` (implied by `--test-inputs` and `--auto-tests`), every
+candidate that compiles is also *run*:
+
+1. The C++ is compiled and linked into a binary in a fresh temp directory.
+2. For each test case, the original program runs under its reference runtime
+   (`python3`/`python` with `-X utf8`, or `ruby`) and the binary runs with the
+   same stdin payload and arguments, each with `--test-timeout` and without a shell.
+3. stdout is normalised (CRLF -> LF, trailing spaces and trailing blank lines
+   dropped) and compared together with the exit code. stderr is captured for
+   the report but never compared.
+4. Mismatches (or a C++ timeout) are sent back to the LLM with the input, the
+   expected output and the actual output, up to `--behavior-retries` rounds.
+
+Test inputs, as JSON (an array, or an object with a `test_cases` array):
+
+```json
+{"test_cases": [
+  {"name": "negatives", "stdin": "-7 2\n"},
+  {"name": "flags", "args": ["--verbose", "two words"]},
+  {"name": "empty", "stdin": "", "expected_stdout": "no numbers\n", "expected_exit_code": 1}
+]}
+```
+
+or as a directory: `<name>.in` (stdin), optional `<name>.args` (one argument
+per line), `<name>.out` (expected stdout) and `<name>.exit` (expected exit code).
+
+The reference runtime is the oracle. When it is not installed, the run is
+reported as `skipped (runtime missing)` and the translation still succeeds.
+Assembly has no reference runtime: it is verified only when every test case
+carries an `expected_stdout` from your test inputs (LLM-predicted outputs are
+never trusted as an oracle); otherwise it is skipped the same way.
+
+A summary table is printed to stderr:
+
+```text
+VULCAN summary
++-------------+-----------------------------------+
+| Stage       | Result                            |
++-------------+-----------------------------------+
+| Language    | Python                            |
+| Compilation | PASS  2 compile(s) with g++       |
+| Behaviour   | PASS  5/5 test case(s) vs python3 |
+| Repairs     | 0 compiler, 1 behavioural         |
+| Result      | OK                                |
++-------------+-----------------------------------+
+
+Behavioural test cases (oracle: python3)
++---+--------------+---------+----------------+--------+--------+
+| # | Test case    | Stdin   | Exit ref / C++ | Result | Detail |
++---+--------------+---------+----------------+--------+--------+
+| 1 | normal       | 3 4 5\n | 0 / 0          | PASS   |        |
+| 2 | empty input  | (empty) | 1 / 1          | PASS   |        |
+...
+```
 
 ## Language profiles
 
@@ -195,9 +295,12 @@ include/vulcan/        public headers, one per module
   json.hpp               minimal JSON escaping and parsing
   http_transport.hpp     IHttpTransport (WinHTTP / libcurl)
   llm_client.hpp         Anthropic + OpenAI-compatible client with retries
-  process.hpp            shell-free process execution
-  compiler_verifier.hpp  temp-dir compile verification
-  pipeline.hpp           detection -> LLM -> compile -> repair loop
+  process.hpp            shell-free process execution (stdin payload files, separate stderr, timeouts)
+  compiler_verifier.hpp  temp-dir compile verification, executable builds
+  diff_verifier.hpp      Stage 3 differential testing against python/ruby
+  test_cases.hpp         --test-inputs loading and LLM test-case parsing
+  summary.hpp            CLI summary tables
+  pipeline.hpp           detection -> LLM -> compile -> repair -> diff test -> semantic repair
 src/                   implementations (+ platform files *_winhttp, *_curl, *_win32, *_posix;
                        profile_python/ruby/assembly.cpp hold the profile texts)
 src/main.cpp           CLI
@@ -208,7 +311,8 @@ examples/              sample inputs
 ## Security notes
 
 - Compilers are started with an argument vector (`fork`/`execv` or `CreateProcessW`); no shell is ever involved, so file names and code cannot inject commands.
-- Generated code is written to a freshly created, randomly named directory under the system temp dir and deleted afterwards. It is only compiled (`-c` / `/c`), never executed.
+- Generated code is written to a freshly created, randomly named directory under the system temp dir and deleted afterwards. Without `--verify-behavior` it is only compiled (`-c` / `/c`), never executed.
+- `--verify-behavior` **executes** both your original program and the LLM-generated binary on your machine, with your user's permissions (each run in its own working directory inside the temp dir, killed after `--test-timeout`). Only use it on code you trust, ideally inside a container or VM.
 - Only HTTPS endpoints are accepted (HTTP only for `localhost`), redirects are not followed, and header values containing CR/LF are rejected.
 - The API key is read from the environment only and never printed.
 
