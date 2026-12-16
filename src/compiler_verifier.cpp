@@ -96,6 +96,66 @@ std::vector<std::string> CompilerVerifier::build_arguments(const CompilerInfo& c
     return args;
 }
 
+std::vector<std::string> CompilerVerifier::build_link_arguments(const CompilerInfo& compiler,
+                                                                const std::filesystem::path& source,
+                                                                const std::filesystem::path& executable) {
+    std::vector<std::string> args{compiler.executable.string()};
+    if (compiler.kind == CompilerKind::Msvc) {
+        args.insert(args.end(), {"/nologo", "/std:c++20", "/EHsc", "/permissive-", "/W4", "/utf-8", "/O2",
+                                 source.string(), "/Fe" + executable.string()});
+    } else {
+        args.insert(args.end(), {"-std=c++20", "-Wall", "-Wextra", "-pedantic", "-fno-diagnostics-color", "-O2",
+                                 source.string(), "-o", executable.string()});
+    }
+    return args;
+}
+
+namespace {
+
+bool write_file(const std::filesystem::path& path, std::string_view content) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    return static_cast<bool>(out);
+}
+
+void strip_prefix(std::string& text, const std::string& prefix) {
+    if (prefix.empty()) return;
+    for (std::size_t pos; (pos = text.find(prefix)) != std::string::npos;) text.replace(pos, prefix.size(), ".");
+}
+
+}  // namespace
+
+ExecutableBuild build_executable(const CompilerInfo& compiler, std::string_view cpp_code,
+                                 const std::filesystem::path& directory, std::chrono::seconds timeout) {
+    ExecutableBuild build;
+    build.compile.compiler = compiler.executable.filename().string();
+    const std::filesystem::path source = directory / "candidate.cpp";
+#ifdef _WIN32
+    build.executable = directory / "candidate.exe";
+#else
+    build.executable = directory / "candidate";
+#endif
+    if (!write_file(source, cpp_code)) {
+        build.compile.diagnostics = "vulcan: failed to write temporary source file";
+        return build;
+    }
+    const ProcessResult process =
+        run_process(CompilerVerifier::build_link_arguments(compiler, source, build.executable), directory, timeout);
+    if (!process.launched) {
+        build.compile.diagnostics = "vulcan: failed to launch compiler: " + process.error;
+        return build;
+    }
+    build.compile.exit_code = process.exit_code;
+    build.compile.timed_out = process.timed_out;
+    build.compile.diagnostics = process.output;
+    if (process.timed_out) build.compile.diagnostics += "\nvulcan: compiler timed out";
+    std::error_code ec;
+    build.compile.success =
+        !process.timed_out && process.exit_code == 0 && std::filesystem::is_regular_file(build.executable, ec);
+    strip_prefix(build.compile.diagnostics, directory.string());
+    return build;
+}
+
 CompilerResult CompilerVerifier::verify(std::string_view cpp_code) const {
     CompilerResult result;
     result.compiler = compiler_.executable.filename().string();
