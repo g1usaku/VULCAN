@@ -1,11 +1,15 @@
 // VULCAN CLI entry point: argument parsing, file I/O and exit codes only.
 #include "vulcan/compiler_verifier.hpp"
+#include "vulcan/diff_verifier.hpp"
 #include "vulcan/http_transport.hpp"
 #include "vulcan/llm_client.hpp"
 #include "vulcan/pipeline.hpp"
+#include "vulcan/summary.hpp"
+#include "vulcan/test_cases.hpp"
 #include "vulcan/types.hpp"
 
 #include <charconv>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -20,6 +24,7 @@ namespace {
 constexpr std::string_view kVersion = "0.1.0";
 constexpr std::uintmax_t kMaxInputBytes = 1024 * 1024;  // 1 MiB
 constexpr int kMaxRetriesLimit = 10;
+constexpr int kMaxTestTimeoutSeconds = 300;
 
 enum ExitCode : int {
     kExitOk = 0,
@@ -27,6 +32,7 @@ enum ExitCode : int {
     kExitInput = 66,
     kExitConfig = 78,
     kExitTranspileFailed = 2,
+    kExitBehaviorMismatch = 3,
     kExitIo = 74,
 };
 
@@ -36,6 +42,12 @@ struct CliOptions {
     vulcan::SourceLanguage language = vulcan::SourceLanguage::Auto;
     vulcan::AsmArchitecture arch = vulcan::AsmArchitecture::Unknown;  ///< Unknown = auto-detect
     int max_retries = 3;
+    // Stage 3: behavioural verification.
+    std::optional<bool> verify_behavior;  ///< --verify-behavior / --no-verify-behavior; unset = implied
+    std::optional<std::string> test_inputs;
+    bool auto_tests = false;
+    int behavior_retries = 2;
+    int test_timeout_seconds = 10;
     bool verbose = false;
     bool show_help = false;
     bool show_version = false;
@@ -45,7 +57,7 @@ void print_help(std::ostream& out) {
     out << "VULCAN " << kVersion << " - transpile Python, Ruby and x86-64 / ARM Assembly to C++20\n\n"
         << "Usage:\n"
         << "  vulcan --input <path> [--output <path>] [--lang auto|python|ruby|asm] [--arch auto|x86-64|arm64|arm32]\n"
-        << "         [--max-retries <n>]\n\n"
+        << "         [--max-retries <n>] [--verify-behavior] [--test-inputs <json_or_dir>] [--auto-tests]\n\n"
         << "Options:\n"
         << "  -i, --input <path>       Source file to translate (required)\n"
         << "  -o, --output <path>      Write verified C++20 here (default: stdout)\n"
@@ -53,6 +65,15 @@ void print_help(std::ostream& out) {
         << "                           (x86-64, arm64, arm32), which implies asm\n"
         << "  -a, --arch <arch>        Assembly architecture: auto (default, detected), x86-64, arm64, arm32\n"
         << "  -r, --max-retries <n>    Compiler-feedback repair rounds, 0-" << kMaxRetriesLimit << " (default 3)\n"
+        << "      --verify-behavior    Differentially test the compiled C++ against the original program\n"
+        << "                           (python3/python, ruby); on by default with --test-inputs or --auto-tests\n"
+        << "      --no-verify-behavior Turn behavioural verification off\n"
+        << "  -t, --test-inputs <json_or_dir>\n"
+        << "                           Test cases: a JSON file, inline JSON, or a directory of <name>.in\n"
+        << "                           (+ optional .args, .out, .exit) files\n"
+        << "      --auto-tests         Ask the LLM for 3-5 test cases (default when no --test-inputs)\n"
+        << "      --behavior-retries <n>  Behavioural repair rounds, 0-" << kMaxRetriesLimit << " (default 2)\n"
+        << "      --test-timeout <s>   Per-run timeout in seconds, 1-" << kMaxTestTimeoutSeconds << " (default 10)\n"
         << "  -v, --verbose            Print progress to stderr\n"
         << "  -h, --help               Show this help\n"
         << "      --version            Show version\n\n"
@@ -62,7 +83,11 @@ void print_help(std::ostream& out) {
         << "                     (default: https://api.anthropic.com/v1/messages)\n"
         << "  VULCAN_MODEL       Model name (required for OpenAI-compatible endpoints)\n"
         << "  VULCAN_API_FORMAT  anthropic|openai (optional; inferred from the URL)\n"
-        << "  VULCAN_CXX         Compiler to verify with (default: cl/clang++/g++ on PATH)\n";
+        << "  VULCAN_CXX         Compiler to verify with (default: cl/clang++/g++ on PATH)\n"
+        << "  VULCAN_PYTHON      Reference Python interpreter (default: python3, then python)\n"
+        << "  VULCAN_RUBY        Reference Ruby interpreter (default: ruby)\n\n"
+        << "Exit codes: 0 ok, 2 translation failed, 3 behaviour differs from the original,\n"
+        << "            64 usage, 66 input, 74 I/O, 78 configuration\n";
 }
 
 std::optional<int> parse_int(std::string_view text) {
@@ -118,6 +143,29 @@ std::string parse_arguments(const std::vector<std::string_view>& args, CliOption
                 return "--max-retries must be an integer between 0 and " + std::to_string(kMaxRetriesLimit);
             }
             options.max_retries = *n;
+        } else if (arg == "--verify-behavior") {
+            options.verify_behavior = true;
+        } else if (arg == "--no-verify-behavior") {
+            options.verify_behavior = false;
+        } else if (arg == "-t" || arg == "--test-inputs") {
+            if (!next_value(value)) return "--test-inputs requires a JSON file, inline JSON or a directory";
+            options.test_inputs = std::string(value);
+        } else if (arg == "--auto-tests") {
+            options.auto_tests = true;
+        } else if (arg == "--behavior-retries") {
+            if (!next_value(value)) return "--behavior-retries requires a number";
+            const auto n = parse_int(value);
+            if (!n || *n < 0 || *n > kMaxRetriesLimit) {
+                return "--behavior-retries must be an integer between 0 and " + std::to_string(kMaxRetriesLimit);
+            }
+            options.behavior_retries = *n;
+        } else if (arg == "--test-timeout") {
+            if (!next_value(value)) return "--test-timeout requires a number of seconds";
+            const auto n = parse_int(value);
+            if (!n || *n < 1 || *n > kMaxTestTimeoutSeconds) {
+                return "--test-timeout must be an integer between 1 and " + std::to_string(kMaxTestTimeoutSeconds);
+            }
+            options.test_timeout_seconds = *n;
         } else {
             return "unknown argument '" + std::string(arg) + "'";
         }
@@ -126,6 +174,7 @@ std::string parse_arguments(const std::vector<std::string_view>& args, CliOption
         options.language != vulcan::SourceLanguage::Assembly) {
         return "--arch only applies to assembly input";
     }
+    if (options.test_inputs && options.auto_tests) return "use either --test-inputs or --auto-tests, not both";
     if (!options.show_help && !options.show_version && options.input.empty()) return "--input is required";
     return {};
 }
@@ -191,6 +240,21 @@ int main(int argc, char** argv) {
     request.language = options.language;
     request.max_retries = options.max_retries;
     request.metadata.assembly.architecture = options.arch;
+    // --verify-behavior is implied by --test-inputs / --auto-tests; without either it auto-generates tests.
+    request.verify_behavior = options.verify_behavior.value_or(options.test_inputs.has_value() || options.auto_tests);
+    request.max_behavior_retries = options.behavior_retries;
+    if (request.verify_behavior) {
+        if (options.test_inputs) {
+            vulcan::TestCaseLoadResult loaded = vulcan::load_test_cases(*options.test_inputs);
+            if (!loaded.ok()) {
+                std::cerr << "vulcan: --test-inputs: " << loaded.error << '\n';
+                return kExitInput;
+            }
+            request.test_cases = std::move(loaded.cases);
+        } else {
+            request.auto_generate_tests = true;
+        }
+    }
     if (const std::string error = read_input(options.input, request.source); !error.empty()) {
         std::cerr << "vulcan: " << error << '\n';
         return kExitInput;
@@ -222,16 +286,23 @@ int main(int argc, char** argv) {
 
     vulcan::HttpLlmClient llm(*config.config, vulcan::make_default_transport());
     const vulcan::CompilerVerifier verifier(*compiler);
-    const vulcan::Pipeline pipeline(llm, verifier, log);
+    vulcan::DiffOptions diff_options;
+    diff_options.run_timeout = std::chrono::seconds{options.test_timeout_seconds};
+    const vulcan::DiffVerifier diff_verifier(*compiler, diff_options);
+    const vulcan::Pipeline pipeline(llm, verifier, diff_verifier, log);
 
     const vulcan::TranspileResult result = pipeline.run(request);
+    const bool show_summary = request.verify_behavior || options.verbose;
     if (!result.success) {
         std::cerr << "vulcan: " << result.error << '\n';
-        if (!result.history.empty()) {
+        const bool behaviour_failed = result.behavior.status == vulcan::DiffStatus::Mismatch;
+        if (!behaviour_failed && !result.history.empty() && !result.history.back().success) {
             std::cerr << "--- last compiler diagnostics ---\n" << result.history.back().diagnostics << '\n';
         }
-        return kExitTranspileFailed;
+        if (show_summary) std::cerr << '\n' << vulcan::render_summary(result);
+        return behaviour_failed ? kExitBehaviorMismatch : kExitTranspileFailed;
     }
+    if (show_summary) std::cerr << vulcan::render_summary(result) << '\n';
 
     if (options.output) {
         if (const std::string error = write_output(*options.output, result.cpp_code); !error.empty()) {

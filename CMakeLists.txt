@@ -37,7 +37,10 @@ add_library(vulcan_core STATIC
     src/llm_client.cpp
     src/process.cpp
     src/compiler_verifier.cpp
+    src/diff_verifier.cpp
+    src/test_cases.cpp
     src/pipeline.cpp
+    src/summary.cpp
 )
 target_include_directories(vulcan_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(vulcan_core PUBLIC cxx_std_20)

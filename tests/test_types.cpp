@@ -50,3 +50,16 @@ TEST_CASE("construct ids are snake_case and distinct") {
     CHECK(vulcan::to_id(Construct::NilHandling) == "nil_handling");
     CHECK(vulcan::to_id(Construct::Blocks) != vulcan::to_id(Construct::Lambdas));
 }
+
+TEST_CASE("DiffStatus has a display name for every value") {
+    using vulcan::DiffStatus;
+    CHECK(vulcan::to_display_name(DiffStatus::Passed) == "passed");
+    CHECK(vulcan::to_display_name(DiffStatus::SkippedRuntimeMissing) == "skipped (runtime missing)");
+    for (auto s : {DiffStatus::NotRun, DiffStatus::Mismatch, DiffStatus::BuildFailed, DiffStatus::Error}) {
+        CHECK(!vulcan::to_display_name(s).empty());
+    }
+    vulcan::DiffReport report;
+    CHECK(!report.passed());
+    report.status = DiffStatus::Passed;
+    CHECK(report.passed());
+}

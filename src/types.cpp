@@ -25,6 +25,18 @@ std::string_view to_display_name(SourceLanguage language) noexcept {
     return "Unknown";
 }
 
+std::string_view to_display_name(DiffStatus status) noexcept {
+    switch (status) {
+        case DiffStatus::NotRun: return "not run";
+        case DiffStatus::Passed: return "passed";
+        case DiffStatus::Mismatch: return "mismatch";
+        case DiffStatus::SkippedRuntimeMissing: return "skipped (runtime missing)";
+        case DiffStatus::BuildFailed: return "build failed";
+        case DiffStatus::Error: return "error";
+    }
+    return "unknown";
+}
+
 std::string_view to_cli_name(SourceLanguage language) noexcept {
     switch (language) {
         case SourceLanguage::Python: return "python";

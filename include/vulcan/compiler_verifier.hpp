@@ -62,11 +62,28 @@ public:
                                                                   const std::filesystem::path& source,
                                                                   const std::filesystem::path& object);
 
+    /// Argument vector that compiles *and links* `source` into `executable`.
+    [[nodiscard]] static std::vector<std::string> build_link_arguments(const CompilerInfo& compiler,
+                                                                       const std::filesystem::path& source,
+                                                                       const std::filesystem::path& executable);
+
     [[nodiscard]] const CompilerInfo& compiler() const noexcept { return compiler_; }
 
 private:
     CompilerInfo compiler_;
     std::chrono::seconds timeout_;
 };
+
+/// A runnable binary produced by build_executable().
+struct ExecutableBuild {
+    CompilerResult compile;               ///< success == true when `executable` exists.
+    std::filesystem::path executable;
+};
+
+/// Writes `cpp_code` into `directory` (an existing, caller-owned temp dir) and
+/// compiles and links it into an executable there. Shell-free.
+[[nodiscard]] ExecutableBuild build_executable(const CompilerInfo& compiler, std::string_view cpp_code,
+                                               const std::filesystem::path& directory,
+                                               std::chrono::seconds timeout);
 
 }  // namespace vulcan

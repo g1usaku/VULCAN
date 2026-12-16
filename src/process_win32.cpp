@@ -10,8 +10,9 @@
 #include <windows.h>
 
 #include <algorithm>
-#include <mutex>
+#include <functional>
 #include <thread>
+#include <vector>
 
 namespace vulcan {
 namespace {
@@ -74,10 +75,9 @@ std::optional<std::filesystem::path> find_executable(std::string_view name) {
     return std::nullopt;
 }
 
-ProcessResult run_process(const std::vector<std::string>& argv, const std::filesystem::path& working_dir,
-                          std::chrono::seconds timeout, std::size_t max_output_bytes) {
+ProcessResult run_process(const ProcessSpec& spec) {
     ProcessResult result;
-    if (argv.empty()) {
+    if (spec.argv.empty()) {
         result.error = "empty argument vector";
         return result;
     }
@@ -85,25 +85,45 @@ ProcessResult run_process(const std::vector<std::string>& argv, const std::files
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
-    HANDLE raw_read = nullptr;
-    HANDLE raw_write = nullptr;
-    if (!CreatePipe(&raw_read, &raw_write, &sa, 0)) {
-        result.error = "CreatePipe failed (" + std::to_string(GetLastError()) + ")";
+
+    auto make_pipe = [&](Handle& read_end, Handle& write_end) -> bool {
+        HANDLE raw_read = nullptr;
+        HANDLE raw_write = nullptr;
+        if (!CreatePipe(&raw_read, &raw_write, &sa, 0)) {
+            result.error = "CreatePipe failed (" + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+        read_end.reset(raw_read);
+        write_end.reset(raw_write);
+        SetHandleInformation(read_end.get(), HANDLE_FLAG_INHERIT, 0);
+        return true;
+    };
+
+    Handle out_read;
+    Handle out_write;
+    if (!make_pipe(out_read, out_write)) return result;
+    Handle err_read;
+    Handle err_write;
+    if (spec.separate_stderr && !make_pipe(err_read, err_write)) return result;
+
+    // stdin: the payload file, or NUL so the child never waits on the console.
+    const std::wstring stdin_name = spec.stdin_path.empty() ? std::wstring(L"NUL") : spec.stdin_path.wstring();
+    Handle stdin_handle(CreateFileW(stdin_name.c_str(), GENERIC_READ, FILE_SHARE_READ, &sa, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (stdin_handle.get() == INVALID_HANDLE_VALUE) {
+        result.error = "cannot open stdin file (" + std::to_string(GetLastError()) + ")";
         return result;
     }
-    Handle read_end(raw_read);
-    Handle write_end(raw_write);
-    SetHandleInformation(read_end.get(), HANDLE_FLAG_INHERIT, 0);
 
     std::string command_line;
-    for (const auto& arg : argv) {
+    for (const auto& arg : spec.argv) {
         if (!command_line.empty()) command_line += ' ';
         command_line += quote_windows_argument(arg);
     }
     std::wstring wide_command = utf8_to_wide(command_line);
-    const std::wstring application = utf8_to_wide(argv.front());
+    const std::wstring application = utf8_to_wide(spec.argv.front());
 
-    // Restrict inheritance to exactly the pipe handle.
+    // Restrict inheritance to exactly the stdio handles.
     SIZE_T attr_size = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
     std::vector<unsigned char> attr_storage(attr_size);
@@ -112,52 +132,60 @@ ProcessResult run_process(const std::vector<std::string>& argv, const std::files
         result.error = "InitializeProcThreadAttributeList failed";
         return result;
     }
-    HANDLE inherit[] = {write_end.get()};
-    UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof(inherit), nullptr,
-                              nullptr);
+    std::vector<HANDLE> inherit{stdin_handle.get(), out_write.get()};
+    if (spec.separate_stderr) inherit.push_back(err_write.get());
+    UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit.data(),
+                              inherit.size() * sizeof(HANDLE), nullptr, nullptr);
 
     STARTUPINFOEXW si{};
     si.StartupInfo.cb = sizeof(si);
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    si.StartupInfo.hStdInput = nullptr;
-    si.StartupInfo.hStdOutput = write_end.get();
-    si.StartupInfo.hStdError = write_end.get();
+    si.StartupInfo.hStdInput = stdin_handle.get();
+    si.StartupInfo.hStdOutput = out_write.get();
+    si.StartupInfo.hStdError = spec.separate_stderr ? err_write.get() : out_write.get();
     si.lpAttributeList = attributes;
 
     PROCESS_INFORMATION pi{};
-    const std::wstring dir = working_dir.wstring();
+    const std::wstring dir = spec.working_dir.wstring();
     const BOOL created = CreateProcessW(application.c_str(), wide_command.data(), nullptr, nullptr, TRUE,
                                         CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
                                         dir.empty() ? nullptr : dir.c_str(), &si.StartupInfo, &pi);
     DeleteProcThreadAttributeList(attributes);
     if (!created) {
-        result.error = "CreateProcessW failed (" + std::to_string(GetLastError()) + ") for " + argv.front();
+        result.error = "CreateProcessW failed (" + std::to_string(GetLastError()) + ") for " + spec.argv.front();
         return result;
     }
     Handle process(pi.hProcess);
     Handle thread(pi.hThread);
-    write_end.reset();  // the child owns the only write handle now
+    out_write.reset();  // the child owns the only write handles now
+    err_write.reset();
+    stdin_handle.reset();
     result.launched = true;
 
-    std::mutex output_mutex;
-    std::thread reader([&] {
+    auto drain = [max = spec.max_output_bytes](HANDLE source, std::string& sink) {
         char buffer[4096];
         DWORD read = 0;
-        while (ReadFile(read_end.get(), buffer, sizeof(buffer), &read, nullptr) && read > 0) {
-            std::lock_guard lock(output_mutex);
-            const auto room = max_output_bytes > result.output.size() ? max_output_bytes - result.output.size() : 0;
-            result.output.append(buffer, std::min<std::size_t>(read, room));
+        while (ReadFile(source, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
+            const auto room = max > sink.size() ? max - sink.size() : 0;
+            sink.append(buffer, std::min<std::size_t>(read, room));
         }
-    });
+    };
+    std::thread out_reader(drain, out_read.get(), std::ref(result.output));
+    std::thread err_reader;
+    if (spec.separate_stderr) err_reader = std::thread(drain, err_read.get(), std::ref(result.error_output));
 
-    const auto timeout_ms = static_cast<DWORD>(std::min<long long>(timeout.count() * 1000LL, 0x7FFFFFFFLL));
+    const auto timeout_ms = static_cast<DWORD>(std::min<long long>(spec.timeout.count(), 0x7FFFFFFFLL));
     if (WaitForSingleObject(process.get(), timeout_ms) == WAIT_TIMEOUT) {
         result.timed_out = true;
         TerminateProcess(process.get(), 1);
         WaitForSingleObject(process.get(), 5000);
     }
-    if (result.timed_out) CancelIoEx(read_end.get(), nullptr);
-    reader.join();
+    if (result.timed_out) {
+        CancelIoEx(out_read.get(), nullptr);
+        if (spec.separate_stderr) CancelIoEx(err_read.get(), nullptr);
+    }
+    out_reader.join();
+    if (err_reader.joinable()) err_reader.join();
 
     DWORD exit_code = 0;
     GetExitCodeProcess(process.get(), &exit_code);

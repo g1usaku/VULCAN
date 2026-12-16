@@ -14,6 +14,8 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ./build/vulcan --input examples/sample.py --output out.cpp
 ./build/vulcan --input examples/sample_arm64.s --arch arm64 --output out.cpp
+./build/vulcan --input examples/stats.py --test-inputs examples/stats_tests.json --output out.cpp
+./build/vulcan --input examples/stats.py --auto-tests --output out.cpp
 ```
 
 Windows (Developer PowerShell for VS 2022): see `README.md`. Windows builds use
@@ -27,20 +29,37 @@ WinHTTP, POSIX builds use libcurl. No other third-party dependencies.
 | `src/*.cpp` | Module implementations; platform code lives in `*_curl.cpp`, `*_winhttp.cpp`, `*_posix.cpp`, `*_win32.cpp` |
 | `src/main.cpp` | CLI entry point only (argument parsing, file I/O, exit codes) |
 | `tests/` | Dependency-free unit tests run by CTest (`vulcan_tests`) |
-| `examples/` | Sample inputs (`sample.py`, `sample.rb`, `sample.asm`, `sample_arm64.s`); expected outputs in `examples/README.md` |
+| `examples/` | Sample inputs (`sample.py`, `sample.rb`, `sample.asm`, `sample_arm64.s`, stdin-driven `stats.py`) and Stage 3 test inputs (`stats_tests.json`, `tests/stats/`); expected outputs in `examples/README.md` |
 
 Module pipeline: `language_detector` (+ `analyze_source` pre-processing via
 `asm_analyzer`/`asm_lexer` and `source_hints`) → `prompt_builder` (texts from
 `language_profiles`, split into `profile_python.cpp`, `profile_ruby.cpp`,
 `profile_assembly.cpp`) → `llm_client` (over `http_transport`) →
-`compiler_verifier` (over `process`) → `pipeline` repair loop. `json` is the
-minimal in-house JSON reader/escaper.
+`compiler_verifier` (over `process`) → `pipeline` repair loop → (Stage 3)
+`diff_verifier` differential tests → behavioural repair loop. `test_cases`
+loads `--test-inputs` and parses LLM-generated cases; `summary` renders the CLI
+tables. `json` is the minimal in-house JSON reader/escaper.
 
 Stage 2 data flow: `TranspileRequest::metadata` carries caller overrides (e.g.
 `--arch arm64`); the pipeline fills the rest via `analyze_source()` and passes
 the resulting `SourceMetadata` into every transpile and repair prompt, where
 it selects the architecture specialisation and renders a `<structural_hints>`
 block. `TranspileResult::metadata` reports what was used.
+
+Stage 3 data flow: with `TranspileRequest::verify_behavior`, a `Pipeline`
+built with an `IBehaviorVerifier` runs `test_cases` (or, with
+`auto_generate_tests`, cases from `build_test_generation_prompt`) after each
+successful compile. `DiffVerifier` links the candidate (`build_executable`),
+runs it and the reference interpreter (`python3`/`python -X utf8`, `ruby`) via
+`run_process(ProcessSpec)` with stdin payload files and per-run timeouts, and
+compares normalised stdout + exit code. `Mismatch` → `build_behavior_repair_prompt`
+(up to `max_behavior_retries`, each with a fresh compile-repair budget);
+`BuildFailed` (link error) → compiler repair prompt; `SkippedRuntimeMissing`,
+`NotRun`, `Error` → success with the skip recorded. The reference runtime is the
+only oracle; `BehaviorTestCase::expected_stdout` is used only when there is no
+runtime and every case has a *trusted* (user-supplied) expectation — LLM-generated
+expectations are never trusted. Results land in `TranspileResult::behavior`
+plus `diff_passed`/`test_cases_run`/`mismatch_details`. CLI exit code 3 = behaviour mismatch.
 
 ## Language profiles
 
@@ -65,12 +84,18 @@ block. `TranspileResult::metadata` reports what was used.
   the network.
 - **Zero hardcoded secrets.** All API configuration comes from environment
   variables only: `VULCAN_API_KEY`, `VULCAN_API_URL`, `VULCAN_MODEL`
-  (optional: `VULCAN_API_FORMAT=anthropic|openai`, `VULCAN_CXX`). Never log the
+  (optional: `VULCAN_API_FORMAT=anthropic|openai`, `VULCAN_CXX`,
+  `VULCAN_PYTHON`, `VULCAN_RUBY`). Never log the
   API key; never commit `.env` files or keys in examples/tests.
-- **No shell, ever, for external processes.** Compilers are launched with an
+- **No shell, ever, for external processes.** Compilers, reference
+  interpreters and generated binaries are launched with an
   argument vector (`fork`/`execv` on POSIX, `CreateProcessW` with escaped
   arguments on Windows). Never use `system()`, `popen()`, `/bin/sh -c` or
-  `cmd /c`.
+  `cmd /c`. Feed stdin through `ProcessSpec::stdin_path` (a file in the temp
+  dir), never through a pipe-writing helper or a shell redirect.
+- **Executing code is opt-in.** Only `--verify-behavior` (or flags implying it)
+  runs the original program or generated binaries; each run gets a timeout and
+  its own working directory in a RAII temp dir. Keep it that way.
 - **Validate paths and inputs.** CLI input must be an existing regular file
   under the size limit; output must not overwrite the input; temp files go in a
   freshly created unique directory under the system temp dir and are removed by

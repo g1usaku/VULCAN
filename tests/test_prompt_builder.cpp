@@ -123,3 +123,44 @@ TEST_CASE("prompts without metadata stay hint-free") {
     const auto prompt = vulcan::build_transpile_prompt(SourceLanguage::Python, "print(1)");
     CHECK(!contains(prompt.user, "<structural_hints>"));
 }
+
+TEST_CASE("test generation prompt asks for 3-5 deterministic JSON cases with edge cases") {
+    const auto prompt = vulcan::build_test_generation_prompt(vulcan::SourceLanguage::Python, "print(input())\n");
+    CHECK(prompt.system.find("between 3 and 5") != std::string::npos);
+    CHECK(prompt.system.find("empty input") != std::string::npos);
+    CHECK(prompt.system.find("negative numbers") != std::string::npos);
+    CHECK(prompt.system.find("deterministic") != std::string::npos);
+    CHECK(prompt.system.find("```json") != std::string::npos);
+    CHECK(prompt.user.find("print(input())") != std::string::npos);
+    CHECK(prompt.user.find("language=\"python\"") != std::string::npos);
+}
+
+TEST_CASE("behavioural repair prompt quotes input, expected and actual output") {
+    vulcan::TestCaseOutcome failure;
+    failure.name = "negative odd";
+    failure.stdin_data = "-7\n";
+    failure.args = {"--flag"};
+    failure.expected_stdout = "-4\n";
+    failure.actual_stdout = "-3\n";
+    failure.expected_exit_code = 0;
+    failure.actual_exit_code = 0;
+    failure.detail = "line 1: expected \"-4\", got \"-3\"";
+    std::vector<vulcan::TestCaseOutcome> failures(5, failure);
+    const auto prompt = vulcan::build_behavior_repair_prompt(vulcan::SourceLanguage::Python, "print(int(input())//2)\n",
+                                                             "int main() {}\n", failures, "python3");
+    CHECK(prompt.system.find("behaves differently") != std::string::npos);
+    CHECK(prompt.user.find("`python3`") != std::string::npos);
+    CHECK(prompt.user.find("<current_cpp>\nint main() {}\n</current_cpp>") != std::string::npos);
+    CHECK(prompt.user.find("<stdin>\n-7\n</stdin>") != std::string::npos);
+    CHECK(prompt.user.find("<expected_stdout>\n-4\n</expected_stdout>") != std::string::npos);
+    CHECK(prompt.user.find("<actual_cpp_stdout>\n-3\n</actual_cpp_stdout>") != std::string::npos);
+    CHECK(prompt.user.find("<args>\"--flag\"</args>") != std::string::npos);
+    CHECK(prompt.user.find("2 more failing case(s) not shown") != std::string::npos);
+    CHECK(prompt.user.find("```cpp") != std::string::npos);
+}
+
+TEST_CASE("extract_json_block prefers json fences and falls back to bare JSON") {
+    CHECK(vulcan::extract_json_block("x\n```json\n[1]\n```\n") == "[1]");
+    CHECK(vulcan::extract_json_block("```\n{\"a\":1}\n```") == "{\"a\":1}");
+    CHECK(vulcan::extract_json_block("Here: {\"test_cases\": []} done") == "{\"test_cases\": []}");
+}

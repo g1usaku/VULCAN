@@ -1,0 +1,9 @@
+{
+  "test_cases": [
+    {"name": "normal", "stdin": "3 4 5\n"},
+    {"name": "empty input", "stdin": ""},
+    {"name": "negatives", "stdin": "-7 2\n"},
+    {"name": "single zero", "stdin": "0\n"},
+    {"name": "large values", "stdin": "9223372036854775807 -9223372036854775807\n"}
+  ]
+}

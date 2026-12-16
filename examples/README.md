@@ -147,3 +147,30 @@ empty sum: 0
 
 With a MinGW build, use `.\build\vulcan.exe` and compile results with
 `g++ -std=c++20 sample_py.cpp -o sample_py.exe`.
+
+## Behavioural verification (Stage 3)
+
+`stats.py` reads integers from stdin, so it is the easiest way to see
+differential testing at work. Two equivalent test-input formats ship with it:
+
+| Path | Format |
+|------|--------|
+| `stats_tests.json` | JSON: `{"test_cases": [{"name", "stdin", "args", "expected_stdout", "expected_exit_code"}]}` (only `stdin` or `args` is needed; the reference interpreter supplies the expected output) |
+| `tests/stats/` | Directory: `<name>.in` is the stdin payload, optional `<name>.args` (one argument per line), `<name>.out` (expected stdout) and `<name>.exit` (expected exit code) |
+
+```powershell
+.\build\Release\vulcan.exe --input examples\stats.py --output stats.cpp --test-inputs examples\stats_tests.json
+.\build\Release\vulcan.exe --input examples\stats.py --output stats.cpp --test-inputs examples\tests\stats
+```
+
+Expected output of `python examples/stats.py` with `-7 2` on stdin:
+
+```text
+count: 2
+sum: -5
+floor mean: -3
+remainder: 1
+min: -7 max: 2
+```
+
+With empty stdin it prints `no numbers` and exits with status 1.

@@ -11,7 +11,10 @@ add_executable(vulcan_tests
     test_llm_client.cpp
     test_process.cpp
     test_compiler_verifier.cpp
+    test_diff_verifier.cpp
+    test_test_cases.cpp
     test_pipeline.cpp
+    test_summary.cpp
     test_examples.cpp
 )
 target_link_libraries(vulcan_tests PRIVATE vulcan_core vulcan_warnings)
@@ -30,3 +33,17 @@ add_test(NAME cli_bad_arch COMMAND vulcan --input x.s --arch mips)
 set_tests_properties(cli_bad_arch PROPERTIES PASS_REGULAR_EXPRESSION "unknown architecture")
 add_test(NAME cli_arch_needs_asm COMMAND vulcan --input x.py --lang python --arch arm64)
 set_tests_properties(cli_arch_needs_asm PROPERTIES PASS_REGULAR_EXPRESSION "only applies to assembly")
+
+# Stage 3 CLI smoke tests (validation happens before any network call).
+add_test(NAME cli_help_mentions_verify_behavior COMMAND vulcan --help)
+set_tests_properties(cli_help_mentions_verify_behavior PROPERTIES PASS_REGULAR_EXPRESSION "--verify-behavior.*--auto-tests")
+add_test(NAME cli_missing_test_inputs
+         COMMAND vulcan --input ${PROJECT_SOURCE_DIR}/examples/sample.py --test-inputs ${PROJECT_SOURCE_DIR}/no-such-tests.json)
+set_tests_properties(cli_missing_test_inputs PROPERTIES PASS_REGULAR_EXPRESSION "test inputs not found")
+add_test(NAME cli_bad_inline_test_inputs
+         COMMAND vulcan --input ${PROJECT_SOURCE_DIR}/examples/sample.py --test-inputs "[{\"args\": 1}]")
+set_tests_properties(cli_bad_inline_test_inputs PROPERTIES PASS_REGULAR_EXPRESSION "must be an array of strings")
+add_test(NAME cli_test_inputs_conflict COMMAND vulcan --input x.py --test-inputs t.json --auto-tests)
+set_tests_properties(cli_test_inputs_conflict PROPERTIES PASS_REGULAR_EXPRESSION "either --test-inputs or --auto-tests")
+add_test(NAME cli_bad_test_timeout COMMAND vulcan --input x.py --test-timeout 0)
+set_tests_properties(cli_bad_test_timeout PROPERTIES PASS_REGULAR_EXPRESSION "--test-timeout must be")

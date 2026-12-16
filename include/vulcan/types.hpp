@@ -122,6 +122,62 @@ struct SourceMetadata {
     std::vector<Construct> constructs; ///< Python / Ruby constructs that need care (sorted, unique)
 };
 
+/// One behavioural test: a stdin payload and/or CLI arguments fed to both the
+/// original program (reference runtime) and the compiled C++20 binary.
+struct BehaviorTestCase {
+    std::string name;               ///< Optional label shown in reports.
+    std::string stdin_data;         ///< Bytes written to the program's stdin.
+    std::vector<std::string> args;  ///< Extra command-line arguments (never shell-interpreted).
+    /// Expected stdout / exit status. The reference runtime, when available,
+    /// always wins; these are the oracle only when it is not (e.g. assembly).
+    std::optional<std::string> expected_stdout;
+    std::optional<int> expected_exit_code;
+    /// false for LLM-generated expectations, which are never used as an oracle.
+    bool trusted_expectation = true;
+};
+
+/// Outcome of a differential-testing run.
+enum class DiffStatus {
+    NotRun,                 ///< Behavioural verification was not requested or had no test cases.
+    Passed,                 ///< Every conclusive test case matched.
+    Mismatch,               ///< At least one stdout or exit-code difference.
+    SkippedRuntimeMissing,  ///< No interpreter on PATH, or assembly without a standalone harness.
+    BuildFailed,            ///< The C++ compiled but could not be linked into a runnable binary.
+    Error,                  ///< Infrastructure failure (temp dir, reference crashed on every case, ...).
+};
+
+/// "passed", "mismatch", "skipped (runtime missing)", ...
+[[nodiscard]] std::string_view to_display_name(DiffStatus status) noexcept;
+
+/// Per-test-case comparison between the reference and the C++ binary.
+struct TestCaseOutcome {
+    std::string name;
+    std::string stdin_data;
+    std::vector<std::string> args;
+    std::string expected_stdout;  ///< Normalised reference stdout.
+    std::string actual_stdout;    ///< Normalised C++ stdout.
+    int expected_exit_code = 0;
+    int actual_exit_code = -1;
+    std::string actual_stderr;    ///< C++ stderr (diagnostic context only, never compared).
+    bool timed_out = false;       ///< The C++ binary exceeded the per-run timeout.
+    bool inconclusive = false;    ///< The reference itself timed out or failed to start.
+    bool passed = false;
+    std::string detail;           ///< First difference, e.g. `line 2: expected "3", got "2"`.
+};
+
+/// Aggregated differential-testing results.
+struct DiffReport {
+    DiffStatus status = DiffStatus::NotRun;
+    std::string oracle;            ///< "python3", "ruby", "expected outputs", ...
+    int test_cases_run = 0;        ///< Conclusive cases compared.
+    int test_cases_passed = 0;
+    std::vector<TestCaseOutcome> cases;
+    std::string mismatch_details;  ///< Human-readable summary of failures / skip reason.
+    std::string build_diagnostics; ///< Linker / compiler output when status == BuildFailed.
+
+    [[nodiscard]] bool passed() const noexcept { return status == DiffStatus::Passed; }
+};
+
 /// Everything the pipeline needs to translate one input file.
 struct TranspileRequest {
     std::filesystem::path input_path;  ///< Used for extension-based detection; may be empty.
@@ -131,6 +187,12 @@ struct TranspileRequest {
     /// Caller-supplied hints (e.g. `--arch arm64`). Fields left Unknown/empty
     /// are filled in by the pipeline's pre-processing; set fields win.
     SourceMetadata metadata;
+
+    // Stage 3: behavioural (differential) verification.
+    bool verify_behavior = false;              ///< Run DiffVerifier after a successful compile.
+    bool auto_generate_tests = false;          ///< Ask the LLM for test cases when `test_cases` is empty.
+    std::vector<BehaviorTestCase> test_cases;  ///< Caller-supplied cases (e.g. --test-inputs).
+    int max_behavior_retries = 2;              ///< Behavioural repair rounds after a mismatch.
 };
 
 /// Outcome of compiling one candidate translation unit.
@@ -151,6 +213,15 @@ struct TranspileResult {
     int attempts = 0;                                ///< Number of compile verifications run.
     std::vector<CompilerResult> history;             ///< One entry per verification.
     std::string error;                               ///< Set when success == false.
+
+    // Stage 3: behavioural (differential) verification, mirroring the last DiffReport.
+    bool diff_passed = false;      ///< true only when behaviour was verified and matched.
+    int test_cases_run = 0;        ///< Conclusive test cases in the last run.
+    std::string mismatch_details;  ///< Failure / skip summary from the last run.
+    DiffReport behavior;           ///< Full last report (status, per-case outcomes).
+    int behavior_runs = 0;         ///< Differential runs performed.
+    int behavior_repairs = 0;      ///< LLM behavioural repair rounds used.
+    std::vector<BehaviorTestCase> test_cases;  ///< Cases actually used (supplied or generated).
 };
 
 }  // namespace vulcan
