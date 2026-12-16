@@ -16,6 +16,7 @@ add_executable(vulcan_tests
     test_test_cases.cpp
     test_pipeline.cpp
     test_summary.cpp
+    test_batch_runner.cpp
     test_examples.cpp
 )
 target_link_libraries(vulcan_tests PRIVATE vulcan_core vulcan_warnings)
