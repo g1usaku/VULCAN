@@ -42,6 +42,7 @@ add_library(vulcan_core STATIC
     src/pipeline.cpp
     src/summary.cpp
     src/file_io.cpp
+    src/cli_options.cpp
     src/batch_scan.cpp
     src/batch_runner.cpp
     src/report_writer.cpp
