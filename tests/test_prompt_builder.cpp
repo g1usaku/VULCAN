@@ -1,5 +1,6 @@
 #include "test_framework.hpp"
 #include "vulcan/prompt_builder.hpp"
+#include "vulcan/language_detector.hpp"
 
 using vulcan::SourceLanguage;
 
@@ -53,4 +54,72 @@ TEST_CASE("extract_cpp_code prefers cpp-tagged fences") {
     CHECK(vulcan::extract_cpp_code("```\nint x;\n```") == "int x;\n");
     CHECK(vulcan::extract_cpp_code("  int main() {}  \n") == "int main() {}\n");
     CHECK(vulcan::extract_cpp_code("   ").empty());
+}
+
+TEST_CASE("system prompt embeds the language profile and a worked example") {
+    const auto py = vulcan::build_system_prompt(SourceLanguage::Python);
+    CHECK(contains(py, "Python -> C++20 profile"));
+    CHECK(contains(py, "<example_source>"));
+    CHECK(contains(py, "<example_cpp>"));
+    CHECK(contains(py, "floor_div"));
+    const auto rb = vulcan::build_system_prompt(SourceLanguage::Ruby);
+    CHECK(contains(rb, "inject"));
+    CHECK(!contains(rb, "Python -> C++20 profile"));
+}
+
+TEST_CASE("assembly system prompt adapts to the detected architecture") {
+    vulcan::SourceMetadata arm;
+    arm.assembly.architecture = vulcan::AsmArchitecture::AArch64;
+    vulcan::SourceMetadata x86;
+    x86.assembly.architecture = vulcan::AsmArchitecture::X86_64;
+    const auto arm_prompt = vulcan::build_system_prompt(SourceLanguage::Assembly, arm);
+    const auto x86_prompt = vulcan::build_system_prompt(SourceLanguage::Assembly, x86);
+    CHECK(contains(arm_prompt, "AArch64 (ARM64) specifics"));
+    CHECK(!contains(arm_prompt, "x86-64 specifics"));
+    CHECK(contains(x86_prompt, "x86-64 specifics"));
+    CHECK(!contains(x86_prompt, "AArch64 (ARM64) specifics"));
+}
+
+TEST_CASE("transpile prompt carries structural hints for ARM input") {
+    constexpr const char* src = "        .text\n        .global _start\n_start: mov x0, #1\n"
+                                "        eor x1, x1, x0, lsl #3\n        mov x8, #93\n        svc #0\n";
+    const auto meta = vulcan::analyze_source(SourceLanguage::Assembly, src);
+    const auto prompt = vulcan::build_transpile_prompt(SourceLanguage::Assembly, src, meta);
+    CHECK(contains(prompt.user, "Translate the following AArch64 (ARM64) Assembly program"));
+    CHECK(contains(prompt.user, "<structural_hints>"));
+    CHECK(contains(prompt.user, "Architecture: AArch64"));
+    CHECK(contains(prompt.user, "AAPCS64"));
+    CHECK(contains(prompt.user, "Target OS: Linux"));
+    CHECK(contains(prompt.user, "_start"));
+    CHECK(contains(prompt.user, "<source language=\"asm\" arch=\"arm64\">"));
+    CHECK(contains(prompt.system, "AArch64 (ARM64) specifics"));
+    // Hints come before the source so the model reads them first.
+    CHECK(prompt.user.find("<structural_hints>") < prompt.user.find("<source "));
+}
+
+TEST_CASE("transpile prompt lists Python construct reminders") {
+    constexpr const char* src = "xs = [3, -1]\nprint(xs[-1] // 2)\n";
+    const auto meta = vulcan::analyze_source(SourceLanguage::Python, src);
+    const auto prompt = vulcan::build_transpile_prompt(SourceLanguage::Python, src, meta);
+    CHECK(contains(prompt.user, "[floor_division]"));
+    CHECK(contains(prompt.user, "[negative_indexing]"));
+    CHECK(contains(prompt.user, "<source language=\"python\">"));
+}
+
+TEST_CASE("repair prompt keeps the hints and the architecture") {
+    vulcan::SourceMetadata meta;
+    meta.assembly.architecture = vulcan::AsmArchitecture::Arm32;
+    meta.assembly.calling_convention = vulcan::CallingConvention::Aapcs32;
+    const auto prompt = vulcan::build_repair_prompt(SourceLanguage::Assembly, "bx lr", "int main() { x }", "g++",
+                                                    "error: x", meta);
+    CHECK(contains(prompt.system, "ARM32 (A32 / Thumb-2) specifics"));
+    CHECK(contains(prompt.system, "repairing"));
+    CHECK(contains(prompt.user, "ARM32 (A32/Thumb) Assembly program failed to compile"));
+    CHECK(contains(prompt.user, "<original_source language=\"asm\" arch=\"arm32\">\nbx lr\n</original_source>"));
+    CHECK(contains(prompt.user, "AAPCS calling convention"));
+}
+
+TEST_CASE("prompts without metadata stay hint-free") {
+    const auto prompt = vulcan::build_transpile_prompt(SourceLanguage::Python, "print(1)");
+    CHECK(!contains(prompt.user, "<structural_hints>"));
 }

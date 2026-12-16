@@ -1,6 +1,7 @@
 #include "vulcan/pipeline.hpp"
 
 #include "vulcan/language_detector.hpp"
+#include "vulcan/language_profiles.hpp"
 #include "vulcan/prompt_builder.hpp"
 
 #include <algorithm>
@@ -35,9 +36,27 @@ TranspileResult Pipeline::run(const TranspileRequest& request) const {
         return result;
     }
 
+    // 1b. Structural pre-processing: architecture / ABI for assembly, construct hints otherwise.
+    result.metadata = analyze_source(language, request.source, request.metadata);
+    const SourceMetadata& meta = result.metadata;
+    if (language == SourceLanguage::Assembly) {
+        const AsmMetadata& a = meta.assembly;
+        log("assembly profile: " + std::string(to_display_name(a.architecture)) + ", " +
+            std::string(to_display_name(a.syntax)) + ", " + std::string(to_display_name(a.os)) + ", " +
+            std::string(to_display_name(a.calling_convention)) + ", " + std::to_string(a.functions.size()) +
+            " function(s)");
+    } else if (!meta.constructs.empty()) {
+        std::string ids;
+        for (const Construct c : meta.constructs) {
+            if (!ids.empty()) ids += ", ";
+            ids += to_id(c);
+        }
+        log("structural hints: " + ids);
+    }
+
     // 2-3. Initial translation.
-    log("requesting " + std::string(to_display_name(language)) + " -> C++20 translation");
-    LlmResponse reply = llm_.complete(build_transpile_prompt(language, request.source));
+    log("requesting " + describe_source(language, meta) + " -> C++20 translation");
+    LlmResponse reply = llm_.complete(build_transpile_prompt(language, request.source, meta));
     if (!reply.ok) {
         result.error = "LLM request failed: " + reply.error;
         return result;
@@ -69,7 +88,7 @@ TranspileResult Pipeline::run(const TranspileRequest& request) const {
 
         log("compilation failed; asking the LLM to repair (round " + std::to_string(round + 1) + ")");
         reply = llm_.complete(
-            build_repair_prompt(language, request.source, result.cpp_code, compiler_name, diagnostics));
+            build_repair_prompt(language, request.source, result.cpp_code, compiler_name, diagnostics, meta));
         if (!reply.ok) {
             result.error = "LLM repair request failed: " + reply.error;
             return result;

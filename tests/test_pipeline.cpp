@@ -101,3 +101,53 @@ TEST_CASE("pipeline reports undetectable language and LLM failures") {
     CHECK(result.error.find("401") != std::string::npos);
     CHECK(verifier.calls == 0);
 }
+
+TEST_CASE("pipeline detects ARM assembly metadata and adapts prompts") {
+    FakeLlm llm;
+    llm.replies = {reply("```cpp\nbad\n```"), reply("```cpp\nGOOD\n```")};
+    FakeVerifier verifier;
+    TranspileRequest req;
+    req.input_path = "lift.s";
+    req.source = "        .text\n        .global _start\n_start: ldp x29, x30, [sp], #16\n"
+                 "        mov x8, #93\n        svc #0\n";
+    const auto result = Pipeline(llm, verifier).run(req);
+    CHECK(result.success);
+    CHECK(result.language == SourceLanguage::Assembly);
+    CHECK(result.metadata.assembly.architecture == AsmArchitecture::AArch64);
+    CHECK(result.metadata.assembly.calling_convention == CallingConvention::Aapcs64);
+    REQUIRE(llm.prompts.size() == 2);
+    for (const auto& prompt : llm.prompts) {
+        CHECK(prompt.system.find("AArch64 (ARM64) specifics") != std::string::npos);
+        CHECK(prompt.user.find("<structural_hints>") != std::string::npos);
+        CHECK(prompt.user.find("arch=\"arm64\"") != std::string::npos);
+    }
+}
+
+TEST_CASE("pipeline honours a caller-forced architecture") {
+    FakeLlm llm;
+    llm.replies = {reply("```cpp\nGOOD\n```")};
+    FakeVerifier verifier;
+    TranspileRequest req;
+    req.input_path = "ambiguous.asm";
+    req.source = "        ret\n";
+    req.metadata.assembly.architecture = AsmArchitecture::Arm32;
+    const auto result = Pipeline(llm, verifier).run(req);
+    CHECK(result.success);
+    CHECK(result.metadata.assembly.architecture == AsmArchitecture::Arm32);
+    REQUIRE(llm.prompts.size() == 1);
+    CHECK(llm.prompts[0].system.find("ARM32 (A32 / Thumb-2) specifics") != std::string::npos);
+    CHECK(llm.prompts[0].user.find("ARM32 (A32/Thumb) Assembly") != std::string::npos);
+}
+
+TEST_CASE("pipeline sends Python construct hints") {
+    FakeLlm llm;
+    llm.replies = {reply("```cpp\nGOOD\n```")};
+    FakeVerifier verifier;
+    TranspileRequest req = python_request();
+    req.source = "xs = [1, 2]\nprint(xs[-1] // 2)\n";
+    const auto result = Pipeline(llm, verifier).run(req);
+    CHECK(result.success);
+    CHECK(!result.metadata.constructs.empty());
+    REQUIRE(llm.prompts.size() == 1);
+    CHECK(llm.prompts[0].user.find("[floor_division]") != std::string::npos);
+}

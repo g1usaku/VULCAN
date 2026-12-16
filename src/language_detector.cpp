@@ -1,7 +1,10 @@
 #include "vulcan/language_detector.hpp"
 
+#include "vulcan/asm_analyzer.hpp"
+#include "vulcan/source_hints.hpp"
+
 #include <algorithm>
-#include <array>
+#include <iterator>
 #include <cctype>
 #include <string>
 
@@ -29,13 +32,20 @@ bool starts_with_any(std::string_view line, std::initializer_list<std::string_vi
 
 bool ends_with(std::string_view line, std::string_view suffix) { return line.ends_with(suffix); }
 
-// Common x86-64 mnemonics, matched as the first token of an (optionally labelled) line.
-constexpr std::array<std::string_view, 32> kMnemonics = {
-    "mov",  "movq", "movl", "lea",  "leaq", "push", "pushq", "pop",  "popq", "add", "addq",
-    "sub",  "subq", "imul", "idiv", "xor",  "and",  "or",    "cmp",  "cmpq", "test", "jmp",
-    "je",   "jne",  "jg",   "jl",   "jz",   "jnz",  "call",  "ret",  "syscall", "inc"};
+// Common x86-64 and ARM (AArch64 / ARM32) mnemonics, matched as the first token
+// of an (optionally labelled) line.
+constexpr std::string_view kMnemonics[] = {
+    // x86-64
+    "mov", "movq", "movl", "lea", "leaq", "push", "pushq", "pop", "popq", "add", "addq", "sub", "subq", "imul",
+    "idiv", "xor", "and", "or", "cmp", "cmpq", "test", "jmp", "je", "jne", "jg", "jl", "jz", "jnz", "call", "ret",
+    "syscall", "inc", "dec", "shl", "shr",
+    // AArch64 / ARM32
+    "ldr", "str", "ldrb", "strb", "ldp", "stp", "adr", "adrp", "bl", "blr", "bx", "cbz", "cbnz", "svc", "movz",
+    "movk", "orr", "eor", "lsl", "lsr", "asr", "subs", "adds", "csel", "madd", "beq", "bne", "b.eq", "b.ne"};
 
 bool is_asm_instruction(std::string_view line) {
+    // Assignments and comparisons are high-level code, never instructions ("b = 1", "test == x").
+    if (line.find(" = ") != std::string_view::npos || line.find("==") != std::string_view::npos) return false;
     // Strip a leading label ("loop: mov ...").
     if (const auto colon = line.find(':'); colon != std::string_view::npos) {
         const auto label = line.substr(0, colon);
@@ -43,7 +53,8 @@ bool is_asm_instruction(std::string_view line) {
     }
     const auto end = line.find_first_of(" \t");
     const std::string token = to_lower(line.substr(0, end));
-    return std::find(kMnemonics.begin(), kMnemonics.end(), token) != kMnemonics.end();
+    if (token.starts_with("b.") && token.size() <= 4) return true;  // AArch64 b.lt, b.hi, ...
+    return std::find(std::begin(kMnemonics), std::end(kMnemonics), token) != std::end(kMnemonics);
 }
 
 }  // namespace
@@ -108,7 +119,8 @@ LanguageScores score_content(std::string_view source) {
 
         // Assembly signatures.
         if (starts_with_any(line, {"section ", "segment ", "global ", "extern ", ".section", ".text", ".data",
-                                   ".bss", ".globl", ".global", ".intel_syntax", "bits "})) {
+                                   ".bss", ".globl", ".global", ".intel_syntax", "bits ", ".arch ", ".syntax ",
+                                   ".arm", ".thumb", ".align ", ".p2align ", ".type ", ".asciz ", ".ascii "})) {
             s.assembly += 4;
         }
         if (is_asm_instruction(line)) s.assembly += 2;
@@ -116,7 +128,11 @@ LanguageScores score_content(std::string_view source) {
             line.find("rax,") != std::string_view::npos || line.find("rdi,") != std::string_view::npos) {
             s.assembly += 1;
         }
-        if (line.starts_with(";")) s.assembly += 1;
+        if (line.find("[sp") != std::string_view::npos || line.find(", #") != std::string_view::npos ||
+            line.find("x29") != std::string_view::npos) {
+            s.assembly += 1;  // ARM operands: stack slots, immediates, frame pointer, register lists
+        }
+        if (line.starts_with(";") || line.starts_with("//") || line.starts_with("@ ")) s.assembly += 1;
     }
     return s;
 }
@@ -139,6 +155,37 @@ SourceLanguage detect_by_content(std::string_view source) {
 SourceLanguage detect_language(const std::filesystem::path& path, std::string_view source) {
     if (const SourceLanguage by_ext = detect_by_extension(path); by_ext != SourceLanguage::Auto) return by_ext;
     return detect_by_content(source);
+}
+
+SourceMetadata analyze_source(SourceLanguage language, std::string_view source, const SourceMetadata& overrides) {
+    SourceMetadata meta;
+    meta.constructs = scan_constructs(language, source);
+    if (language == SourceLanguage::Assembly) {
+        meta.assembly = analyze_assembly(source);
+        const AsmMetadata& given = overrides.assembly;
+        AsmMetadata& out = meta.assembly;
+        if (given.architecture != AsmArchitecture::Unknown && given.architecture != out.architecture) {
+            out.architecture = given.architecture;
+            // Re-derive dependent fields so they stay consistent with the forced architecture.
+            out.syntax = given.architecture == AsmArchitecture::X86_64
+                             ? (out.syntax == AsmSyntax::Att ? AsmSyntax::Att : AsmSyntax::Intel)
+                             : AsmSyntax::ArmGnu;
+            out.calling_convention = default_calling_convention(out.architecture, out.os);
+        }
+        if (given.syntax != AsmSyntax::Unknown) out.syntax = given.syntax;
+        if (given.os != TargetOs::Unknown) {
+            out.os = given.os;
+            out.calling_convention = default_calling_convention(out.architecture, out.os);
+        }
+        if (given.calling_convention != CallingConvention::Unknown) out.calling_convention = given.calling_convention;
+    }
+    for (const Construct c : overrides.constructs) {
+        if (std::find(meta.constructs.begin(), meta.constructs.end(), c) == meta.constructs.end()) {
+            meta.constructs.push_back(c);
+        }
+    }
+    std::sort(meta.constructs.begin(), meta.constructs.end());
+    return meta;
 }
 
 }  // namespace vulcan

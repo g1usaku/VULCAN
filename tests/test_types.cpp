@@ -18,5 +18,35 @@ TEST_CASE("language names round-trip through the CLI name") {
     for (auto lang : {SourceLanguage::Python, SourceLanguage::Ruby, SourceLanguage::Assembly, SourceLanguage::Auto}) {
         CHECK(vulcan::parse_language(vulcan::to_cli_name(lang)) == lang);
     }
-    CHECK(vulcan::to_display_name(SourceLanguage::Assembly) == "x86-64 Assembly");
+    CHECK(vulcan::to_display_name(SourceLanguage::Assembly) == "Assembly");
+}
+
+TEST_CASE("parse_language maps architecture names to Assembly") {
+    CHECK(vulcan::parse_language("arm64") == SourceLanguage::Assembly);
+    CHECK(vulcan::parse_language("AArch64") == SourceLanguage::Assembly);
+    CHECK(vulcan::parse_language("arm32") == SourceLanguage::Assembly);
+    CHECK(vulcan::parse_language("amd64") == SourceLanguage::Assembly);
+}
+
+TEST_CASE("parse_asm_architecture accepts aliases and round-trips CLI names") {
+    using vulcan::AsmArchitecture;
+    CHECK(vulcan::parse_asm_architecture("x86_64") == AsmArchitecture::X86_64);
+    CHECK(vulcan::parse_asm_architecture("X64") == AsmArchitecture::X86_64);
+    CHECK(vulcan::parse_asm_architecture("aarch64") == AsmArchitecture::AArch64);
+    CHECK(vulcan::parse_asm_architecture("ARMv7") == AsmArchitecture::Arm32);
+    CHECK(vulcan::parse_asm_architecture("thumb") == AsmArchitecture::Arm32);
+    CHECK(vulcan::parse_asm_architecture("auto") == AsmArchitecture::Unknown);
+    CHECK(!vulcan::parse_asm_architecture("mips").has_value());
+    for (auto arch : {AsmArchitecture::X86_64, AsmArchitecture::AArch64, AsmArchitecture::Arm32,
+                      AsmArchitecture::Unknown}) {
+        CHECK(vulcan::parse_asm_architecture(vulcan::to_cli_name(arch)) == arch);
+    }
+}
+
+TEST_CASE("construct ids are snake_case and distinct") {
+    using vulcan::Construct;
+    CHECK(vulcan::to_id(Construct::FloorDivision) == "floor_division");
+    CHECK(vulcan::to_id(Construct::InjectReduce) == "inject_reduce");
+    CHECK(vulcan::to_id(Construct::NilHandling) == "nil_handling");
+    CHECK(vulcan::to_id(Construct::Blocks) != vulcan::to_id(Construct::Lambdas));
 }

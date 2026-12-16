@@ -1,21 +1,22 @@
 # VULCAN (`vulcan-cpp`)
 
 VULCAN is a C++20 command-line transpiler and code lifter. It translates
-**Python**, **Ruby** and **x86-64 Assembly** into clean, idiomatic, compilable
-**C++20**, and proves the output compiles:
+**Python**, **Ruby** and **Assembly (x86-64, AArch64/ARM64 and ARM32)** into
+clean, idiomatic, compilable **C++20**, and proves the output compiles:
 
 1. **Detect** the source language (`--lang auto`) from the file extension and syntax heuristics.
-2. **Prompt** an LLM with language-specific rules (RAII, STL containers, explicit types, code-only output).
-3. **Request** the translation over HTTPS, with exponential backoff, jitter and `Retry-After` support.
-4. **Verify** by compiling the result with your real C++ compiler (`cl`, `g++` or `clang++`) in an isolated temp directory.
-5. **Self-heal**: on failure, the compiler's diagnostics go back to the LLM in a repair prompt, up to `--max-retries` rounds (default 3).
+2. **Pre-process** the input: for assembly, detect the architecture (x86-64 / AArch64 / ARM32), assembler syntax, target OS, calling convention, functions and external calls; for Python and Ruby, spot constructs that need care (floor division, negative indexing, slicing, blocks, `inject`, symbols, ...).
+3. **Prompt** an LLM with a deep language profile (static typing, container mapping, edge cases, lifting rules), the architecture-specific specialisation, a worked example and the input-specific hints from step 2.
+4. **Request** the translation over HTTPS, with exponential backoff, jitter and `Retry-After` support.
+5. **Verify** by compiling the result with your real C++ compiler (`cl`, `g++` or `clang++`) in an isolated temp directory.
+6. **Self-heal**: on failure, the compiler's diagnostics go back to the LLM in a repair prompt, up to `--max-retries` rounds (default 3).
 
 Only code that compiles is written to `--output`.
 
 ```
-source.py ──► detector ──► prompt ──► LLM ──► compiler ──► out.cpp
-                                       ▲          │ errors
-                                       └─ repair ◄┘
+source.py ──► detector ──► analyzer ──► profile prompt ──► LLM ──► compiler ──► out.cpp
+                                                             ▲          │ errors
+                                                             └─ repair ◄┘
 ```
 
 ## Requirements
@@ -118,14 +119,16 @@ $env:VULCAN_API_KEY = "local"
 ## Usage
 
 ```text
-vulcan --input <path> [--output <path>] [--lang auto|python|ruby|asm] [--max-retries <n>] [--verbose]
+vulcan --input <path> [--output <path>] [--lang auto|python|ruby|asm] [--arch auto|x86-64|arm64|arm32]
+       [--max-retries <n>] [--verbose]
 ```
 
 | Option | Description |
 |--------|-------------|
 | `-i, --input <path>` | Source file to translate (required, regular file, max 1 MiB) |
 | `-o, --output <path>` | Where to write the verified C++20 (default: stdout). Never overwrites the input |
-| `-l, --lang <lang>` | `auto` (default), `python`, `ruby`, `asm` |
+| `-l, --lang <lang>` | `auto` (default), `python`, `ruby`, `asm`, or an architecture name (`x86-64`, `arm64`, `arm32`), which implies `asm` |
+| `-a, --arch <arch>` | Assembly architecture: `auto` (default, detected from registers/mnemonics/directives), `x86-64`, `arm64` (AArch64), `arm32` (A32/Thumb) |
 | `-r, --max-retries <n>` | Compiler-feedback repair rounds, 0 to 10 (default 3) |
 | `-v, --verbose` | Progress on stderr |
 | `-h, --help` / `--version` | Help / version |
@@ -136,6 +139,7 @@ Examples (PowerShell, MSVC build):
 .\build\Release\vulcan.exe --input examples\sample.py  --output sample_py.cpp  --verbose
 .\build\Release\vulcan.exe --input examples\sample.rb  --output sample_rb.cpp  --lang ruby
 .\build\Release\vulcan.exe --input examples\sample.asm --output sample_asm.cpp --max-retries 5
+.\build\Release\vulcan.exe --input examples\sample_arm64.s --output sample_arm64.cpp --arch arm64
 
 # Build and run a result
 cl /nologo /std:c++20 /EHsc sample_py.cpp
@@ -153,24 +157,40 @@ Exit codes: `0` success, `2` translation still failed after all repairs (the
 last diagnostics are printed), `64` bad arguments, `66` bad input file, `74`
 output error, `78` missing configuration or compiler.
 
+## Language profiles
+
+| Source | Highlights of the profile |
+|--------|---------------------------|
+| Python | One static type per variable (honours type hints); `list`/`dict`/`set` -> `std::vector`/`std::unordered_map`/`std::unordered_set` with dict insertion order preserved; floor division and modulo with negative operands, negative indexing, clamped slicing, empty inputs (`max([])`, `"".split()`), `print`/repr and f-string formatting, stable sorting, generators, `None` -> `std::optional` |
+| Ruby | Blocks and iterators (`each`, `map`, `select`, `reject`, `inject`/`reduce`, `each_with_object`, `group_by`, `sort_by`) -> `<algorithm>`/`<ranges>`/loops; hashes with ordered keys; symbols -> `enum class` or string constants; `Struct`, classes, `attr_*`, `Comparable`, modules; `puts`/`p`/interpolation semantics; nil and truthiness |
+| Assembly | Lifting workflow: functions from labels and calls, parameters/returns from the calling convention, structured `if`/loops instead of `goto`, `[base + index*scale + disp]` -> arrays and struct fields, operand widths and signedness, bitwise ops with `<bit>`, syscalls/libc -> iostreams; concise comments mapping registers to variables. Specialisations for x86-64 (System V / Win64, Intel and AT&T), AArch64 (AAPCS64, pre/post-index addressing, `csel`, `madd`/`msub`, `cbz`/`tbz`) and ARM32 (AAPCS, conditional execution, barrel shifter, `ldm`/`stm`) |
+
+Every profile ships with a worked example whose C++ compiles cleanly. The
+detected metadata is sent with the source as a `<structural_hints>` block, so
+the prompt adapts to each input automatically.
+
 ## Examples
 
 | File | What it exercises |
 |------|-------------------|
-| [`examples/sample.py`](examples/sample.py) | dataclass, sorting with a key, f-string formatting, dict counting, comprehensions |
-| [`examples/sample.rb`](examples/sample.rb) | classes, `attr_reader`, blocks, hashes, ranges, method chaining, exceptions |
-| [`examples/sample.asm`](examples/sample.asm) | NASM x86-64 Linux: array loop, max search, decimal printing via `syscall` |
+| [`examples/sample.py`](examples/sample.py) | dataclass, type inference, dict/set/list mapping, comprehensions, generators, stable sorting, floor division/modulo with negatives, negative indexing, slicing, empty inputs, `None` |
+| [`examples/sample.rb`](examples/sample.rb) | classes, `Struct`, `Comparable`, modules, blocks, `each`/`map`/`select`/`inject`/`reduce`/`group_by`, hashes, symbols, ranges, `yield`, exceptions, nil handling |
+| [`examples/sample.asm`](examples/sample.asm) | NASM x86-64 Linux: System V functions, signed compares, loops, bit counting, `rol`/`xor` checksum, array of structs, decimal/hex printing via `syscall` |
+| [`examples/sample_arm64.s`](examples/sample_arm64.s) | AArch64 Linux: post-indexed loads, `cbz`/`csel`, `udiv`/`msub`, `ror`/`eor`, `clz`/`rbit`, struct offsets with `madd`, `svc` syscalls |
 
-Run the originals to compare output: `python examples/sample.py`,
-`ruby examples/sample.rb`, and on Linux
-`nasm -f elf64 examples/sample.asm -o s.o && ld s.o -o s && ./s`.
+Expected outputs and run commands for every sample are in
+[`examples/README.md`](examples/README.md).
 
 ## Project layout
 
 ```
 include/vulcan/        public headers, one per module
-  types.hpp              SourceLanguage, TranspileRequest, CompilerResult, TranspileResult
-  language_detector.hpp  extension + heuristic detection
+  types.hpp              SourceLanguage, AsmArchitecture, SourceMetadata, TranspileRequest/Result, ...
+  language_detector.hpp  extension + heuristic detection, analyze_source() pre-processing
+  asm_lexer.hpp          comment-aware assembly line lexer and register tables
+  asm_analyzer.hpp       x86-64 / AArch64 / ARM32 detection, syntax, OS, ABI, functions
+  source_hints.hpp       Python / Ruby construct scanner (floor division, blocks, ...)
+  language_profiles.hpp  deep per-language profiles, worked examples, hint rendering
   prompt_builder.hpp     system/user/repair prompts, code extraction
   json.hpp               minimal JSON escaping and parsing
   http_transport.hpp     IHttpTransport (WinHTTP / libcurl)
@@ -178,7 +198,8 @@ include/vulcan/        public headers, one per module
   process.hpp            shell-free process execution
   compiler_verifier.hpp  temp-dir compile verification
   pipeline.hpp           detection -> LLM -> compile -> repair loop
-src/                   implementations (+ platform files *_winhttp, *_curl, *_win32, *_posix)
+src/                   implementations (+ platform files *_winhttp, *_curl, *_win32, *_posix;
+                       profile_python/ruby/assembly.cpp hold the profile texts)
 src/main.cpp           CLI
 tests/                 dependency-free unit tests (CTest)
 examples/              sample inputs
