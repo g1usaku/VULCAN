@@ -12,8 +12,10 @@ add_executable(vulcan_tests
     test_process.cpp
     test_compiler_verifier.cpp
     test_pipeline.cpp
+    test_examples.cpp
 )
 target_link_libraries(vulcan_tests PRIVATE vulcan_core vulcan_warnings)
+target_compile_definitions(vulcan_tests PRIVATE VULCAN_EXAMPLES_DIR="${PROJECT_SOURCE_DIR}/examples")
 add_test(NAME vulcan_tests COMMAND vulcan_tests)
 
 # CLI smoke tests (no network, no API key needed).
